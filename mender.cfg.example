@@ -557,6 +557,44 @@ max_stop_walk = 150
 max_refs = 10
 
 ## ============================================================
+[extend]
+##
+## Extend mode (optional, step 6 after the merge rebuild). A gene not merged in step 6 whose
+## protein is a piece of a longer reference protein -- the best DIAMOND hit of some reference
+## source (id prefix: TRINITY, XP, LOTGI, ...) covers >= min_qcov % of the gene and < max_ref_cov %
+## of the reference -- is rebuilt from that protein with miniprot over the gene +/- flank bp.
+## The best hit is judged per source because the best hit overall is often an ORF of the
+## gene's own fragmented transcript, as short as the gene. SUPPORTED (as in [miniprot]) models
+## replace the gene. A same-strand gene whose CDS the new model overlaps is absorbed only if it
+## hits the same reference protein, or has no DIAMOND hit at all and >= min_in_frame of its CDS
+## is read in frame by the new model; any other overlap rejects the extension. Extended genes
+## are Mender genes (merge_id=extend_<n>) validated by step 8 like merges; results in
+## extend.tsv. Needs run_miniprot = yes.
+## Congeria test (50 lone fragment-shaped genes): 16 of 35 with a bigger gene in the genome
+## extended, 0 of 15 without one.
+
+## run_extend: yes/no. Default: no.
+run_extend = no
+
+## min_qcov / max_ref_cov: the fragment shape (% of the gene / % of the reference the hit
+## covers). Defaults: 80 / 50.
+min_qcov = 80
+max_ref_cov = 50
+
+## flank: bp on each side of the gene searched for the rest of the gene. Default: 50000.
+flank = 50000
+
+## max_refs: fragment-shaped hits tried, best bitscore first. Default: 5.
+max_refs = 5
+
+## min_prot_cov: minimum fraction of the reference protein aligned. Default: 0.80.
+min_prot_cov = 0.80
+
+## min_in_frame: fraction of a no-hit neighbour's CDS the new model must read in frame to
+## absorb it. Default: 0.5.
+min_in_frame = 0.5
+
+## ============================================================
 [paths]
 ##
 ## Paths to scripts and tools. Leave blank to use whatever is in $PATH.

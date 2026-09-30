@@ -190,6 +190,16 @@ my $mp_exclude_desc   = cfg("miniprot", "exclude_ref_desc", "readthrough|novel p
 my $mp_min_species    = cfg("miniprot", "min_species", "1");
 my $mp_ref_species    = cfg("miniprot", "ref_species", "");
 
+# extend mode (step 6, after the merge rebuild; optional): lone genes whose protein is a
+# piece of a longer reference protein, rebuilt from that protein with miniprot
+my $run_extend        = cfg("extend", "run_extend",   "no");
+my $ext_min_qcov      = cfg("extend", "min_qcov",     "80");
+my $ext_max_ref_cov   = cfg("extend", "max_ref_cov",  "50");
+my $ext_flank         = cfg("extend", "flank",        "50000");
+my $ext_max_refs      = cfg("extend", "max_refs",     "5");
+my $ext_min_prot_cov  = cfg("extend", "min_prot_cov", "0.80");
+my $ext_min_in_frame  = cfg("extend", "min_in_frame", "0.5");
+
 # config keys of the MSA junction scoring, removed 2026-09-28 (it did not separate
 # false merges from real ones): accepted but ignored, with a warning
 my @obsolete_msa_keys;
@@ -353,6 +363,7 @@ my $isoseq_script    = "$scripts_dir/validate_merge_with_isoseq.pl";
 my $merge_script     = "$scripts_dir/merge_split_genes.pl";
 my $transl_script    = "$scripts_dir/validate_merge_translation.pl";
 my $miniprot_script  = "$scripts_dir/rebuild_with_miniprot.pl";
+my $extend_script    = "$scripts_dir/extend_genes.pl";
 
 # ---------------------------------------------------------------------------
 # Determine which steps to run
@@ -518,6 +529,7 @@ if ($run_transl_val !~ /^no$/i) {
     print "  min_ref_cov:   $tv_min_ref_cov\n";
 }
 print "miniprot rebuild: ", ($run_miniprot =~ /^no$/i ? "no" : "yes (flank $mp_flank bp, min_prot_cov $mp_min_prot_cov, up to $mp_max_refs references)"), "\n";
+print "extend mode:      ", ($run_extend =~ /^yes$/i ? "yes (flank $ext_flank bp, fragment shape: >= $ext_min_qcov% of the gene, < $ext_max_ref_cov% of the reference)" : "no"), "\n";
 print "=" x 60, "\n";
 
 # ---------------------------------------------------------------------------
@@ -833,6 +845,27 @@ if ($run_steps{6}) {
               . " --miniprot_bin $miniprot_bin --samtools_bin $samtools_bin",
               "Rebuild merged genes with miniprot");
     }
+
+    # Extend mode (run_extend = yes): a lone gene whose protein is a piece of a longer
+    # reference protein is rebuilt from that protein with miniprot; same-strand pieces of
+    # the same gene are absorbed. Extended genes are Mender genes (merge_id=extend_<n>,
+    # merged_from=) validated and, on FAIL, restored by step 8 like merged genes.
+    if ($run_extend =~ /^yes$/i) {
+        die "ERROR: run_extend = yes needs run_miniprot = yes (the extension is a miniprot rebuild)\n"
+            if $run_miniprot =~ /^no$/i;
+        check_file($extend_script, "extend_genes.pl");
+        check_file($diamond_out,   "diamond output (run step 2 first)");
+        (my $log_file = $output_gff) =~ s/\.gff$/.log/i;
+        my $unextended_gff = "$run_dir/merges.before_extend.gff";
+        run_cmd("mv $output_gff $unextended_gff", "Keep the annotation before extension");
+        run_cmd("$perl_bin $extend_script"
+              . " --annotation $unextended_gff --diamond $diamond_out --ref_fa $subject_fa --genome_fa $genome_fa"
+              . " --removed_gff $removed_gff --out $output_gff --report $run_dir/extend.tsv --log $log_file"
+              . " --min_qcov $ext_min_qcov --max_ref_cov $ext_max_ref_cov --flank $ext_flank --max_refs $ext_max_refs"
+              . " --min_prot_cov $ext_min_prot_cov --min_in_frame $ext_min_in_frame --threads $threads --scratch $run_workdir"
+              . " --miniprot_bin $miniprot_bin --samtools_bin $samtools_bin",
+              "Extend fragment genes with miniprot");
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -854,12 +887,13 @@ if ($run_steps{7}) {
         chomp ($before, $after, $removed);
         my $log_file = $output_gff;
         $log_file =~ s/\.gff$/.log/i;
-        my $merged = `grep -c '^merge_' $log_file 2>/dev/null` || 0;
+        # one line per new gene: merge_<n> (step 6 merges) and extend_<n> (extend mode)
+        my $merged = `grep -cE '^(merge|extend)_' $log_file 2>/dev/null` || 0;
         chomp $merged;
         print "  Input genes:    $before\n";
         print "  Output genes:   $after\n";
         print "  Removed genes:  $removed\n";
-        print "  Merged genes:   $merged\n";
+        print "  Merged + extended genes: $merged\n";
         # a part-of-a-chain merge puts its dropped pieces back into the annotation; they are
         # still listed in removed.gff (miniprot.tsv dropped_pieces), so add them back here
         my $dropped = 0;
@@ -1405,6 +1439,8 @@ if ($run_steps{10}) {
         ["$tv_out/fail.gff3",           "FAIL merges only"],
         ["$tv_out/miniprot.tsv",        "miniprot rebuild: per merge, SUPPORTED / NOT_SUPPORTED and why"],
         ["$tv_out/merges.placeholder.gff", "merged models before the miniprot rebuild"],
+        ["$tv_out/extend.tsv",             "extend mode: per candidate, EXTENDED / NOT_EXTENDED and why (run_extend = yes)"],
+        ["$tv_out/merges.before_extend.gff", "the annotation before extend mode (run_extend = yes)"],
         ["$tv_out/pass_proteins.fa",       "translated proteins for PASS merges (step 8)"],
         ["$tv_out/geneset/genes.gff",        "gene set for the datastore: annotation (step 10)"],
         ["$tv_out/geneset/genes.gtf",        "gene set: annotation as GTF (step 10)"],
