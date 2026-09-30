@@ -96,6 +96,18 @@ The MSA junction scoring keys (`min_junction_score`, `no_msa`, `aligner`, `w_con
 | `min_prot_cov` | Minimum fraction of the reference protein the alignment must cover | `0.80` | Also required: no frameshift, no in-frame stop, CDS over every source gene |
 | `max_refs` | How many ranked reference candidates (`rebuild_candidates`, best first) to try | `10` (all written) | The first SUPPORTED one is used; `rebuild_ref` (miniprot.tsv, report.tsv), `miniprot_ref_rank` / `miniprot_refs_tried` record which and how many |
 
+
+## `[extend]`
+
+| Key | What it controls | Default | Notes |
+|-----|-----------------|---------|-------|
+| `run_extend` | Extend fragment genes with miniprot (step 6, after the merge rebuild) | `no` | A lone gene whose protein is a piece of a longer reference protein is rebuilt from it; same-strand pieces of the same gene absorbed. Results in `extend.tsv`; extended genes (`merge_id=extend_<n>`) are validated and restored on FAIL by step 8. Needs `run_miniprot = yes`. Congeria test: 16/35 bigger genes extended, 0/15 controls |
+| `min_qcov` | Fragment shape: % of the gene the best hit (per reference source) covers | `80` | Per source (TRINITY, XP, LOTGI, ...): the best hit overall is often the gene's own fragmented transcript |
+| `max_ref_cov` | Fragment shape: the hit covers < this % of the reference | `50` | — |
+| `flank` | bp on each side of the gene searched | `50000` | — |
+| `max_refs` | Fragment-shaped hits tried, best bitscore first | `5` | — |
+| `min_prot_cov` | Minimum fraction of the reference aligned | `0.80` | Also: no frameshift, no in-frame stop, the model over the gene |
+| `min_in_frame` | Fraction of a no-hit neighbour's CDS read in frame to absorb it | `0.5` | A neighbour with DIAMOND hits of its own is absorbed only if it hits the same reference |
 ---
 
 ## `[paths]`
