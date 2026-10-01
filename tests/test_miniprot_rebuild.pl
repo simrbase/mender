@@ -349,14 +349,19 @@ if (system("which minimap2 > /dev/null 2>&1") == 0) {
     my $base = substr($mrna_far, $pos, 1);
     substr($mrna_far, $pos, 1) = $base eq 'A' ? 'C' : 'A';
   }
-  write_file("$dir/tx.fa", ">TX1\n$mrna\n>TX2\n$mrna_rc\n>TX3\n$mrna_far\n");
+  # TX4: one codon of the ORF missing from the transcript (the genome has it); TX5: the whole
+  # mRNA, but its ORF given one base off (the genome does not read from ATG to stop there)
+  my $mrna_codon = $mrna; substr($mrna_codon, 40 + 180, 3) = '';
+  write_file("$dir/tx.fa", ">TX1\n$mrna\n>TX2\n$mrna_rc\n>TX3\n$mrna_far\n>TX4\n$mrna_codon\n>TX5\n$mrna\n");
   my $table_header = join("\t", qw(orf_id transcript start end strand aa same_orf_as)) . "\n";
   my ($rc_start, $rc_end) = (length($mrna) - $orf_end + 1, length($mrna) - $orf_start + 1);
   write_file("$dir/tx_orfs.tsv", $table_header
     . join("\t", 'TX1.orf', 'TX1', $orf_start, $orf_end, '+', 240, '.') . "\n"
     . join("\t", 'TX2.orf', 'TX2', $rc_start, $rc_end, '-', 240, '.') . "\n"
-    . join("\t", 'TX3.orf', 'TX3', $orf_start, $orf_end, '+', 240, '.') . "\n");
-  write_file("$dir/ref_tx.fa", ">REFP description:the gene's own protein\n$protein\n>TX1.orf\n$protein\n>TX2.orf\n$protein\n>TX3.orf\n$protein\n");
+    . join("\t", 'TX3.orf', 'TX3', $orf_start, $orf_end, '+', 240, '.') . "\n"
+    . join("\t", 'TX4.orf', 'TX4', $orf_start, $orf_end - 3, '+', 239, '.') . "\n"
+    . join("\t", 'TX5.orf', 'TX5', $orf_start + 1, $orf_end + 1, '+', 240, '.') . "\n");
+  write_file("$dir/ref_tx.fa", ">REFP description:the gene's own protein\n$protein\n>TX1.orf\n$protein\n>TX2.orf\n$protein\n>TX3.orf\n$protein\n>TX4.orf\n$protein\n>TX5.orf\n$protein\n");
   my $cols = join("\t", qw(merge_id genes_in_order flag max_tiling_hits tiling_cov_pct tiling_ref rebuild_candidates)) . "\n";
   my $run_tx = sub { my ($tag, $candidates) = @_;
     write_file("$dir/merges_$tag.txt", $cols . "merge_1\tA,B\tCLEAN\t3\t95\tREFP\t$candidates\n");
@@ -400,8 +405,15 @@ if (system("which minimap2 > /dev/null 2>&1") == 0) {
         'T3: a transcript under 95% identity is not used; the protein reference rebuilds the gene (evidence protein)', $gene_far);
   check($report_far =~ /\tTX3\.orf=[^\t]*identity_0\.\d+/ && $report_far =~ /\tprotein$/,
         'T3: refs_failed records the transcript and its identity; evidence column = protein', $report_far);
+  my ($gene_codon, $segments_codon) = $run_tx->('tx4', 'TX4.orf,REFP');
+  check($gene_codon =~ /miniprot_support=SUPPORTED;/ && $gene_codon =~ /rebuild_evidence=own_transcript/
+        && $gene_codon =~ /transcript_orf_indel=yes/ && translate(cds_sequence(@$segments_codon)) eq "$protein*",
+        'T4: a transcript missing one codon of the ORF is used; the CDS is the genome\'s and reads from M to the stop', $gene_codon);
+  my ($gene_base, $segments_base, $exons_base, $utrs_base, $report_base) = $run_tx->('tx5', 'TX5.orf,REFP');
+  check($gene_base =~ /miniprot_ref=REFP;/ && $gene_base =~ /rebuild_evidence=protein/ && $report_base =~ /TX5\.orf=[^\t]*orf_broken_in_genome/,
+        'T5: an ORF that does not read from ATG to stop in the genome is not used (orf_broken_in_genome); the protein rebuilds the gene', $report_base);
 } else {
-  print "SKIP T1-T3: minimap2 not in PATH\n";
+  print "SKIP T1-T5: minimap2 not in PATH\n";
 }
 
 # ---- F1: a miniprot run that fails stops the rebuild; it is not reported as no_alignment

@@ -93,9 +93,11 @@ subject_fa = anolis_proteome.fa
 ##   - Step 6 tries them first. The TRANSCRIPT is aligned to the merged locus as nucleotides
 ##     (minimap2, spliced). It must match at >= min_transcript_identity ([miniprot], 0.95):
 ##     the species' own transcript matches its own genome; one that matches at 80% belongs to
-##     another locus. Its ORF must lie in the genome with no insertion or deletion and read
+##     another locus. Its ORF must lie in the genome over its whole length and read there
 ##     from ATG to stop. The model then has the transcript's exons, start, stop and UTRs.
-##   - A merge rebuilt this way is recorded as evidence = own_transcript; one rebuilt on a
+##   - When the transcript does not align as a whole, its ORF's protein is aligned with
+##     miniprot under the same identity rule (evidence = own_transcript_orf, CDS only).
+##   - A merge rebuilt from the transcript is recorded as evidence = own_transcript; one rebuilt on a
 ##     protein of subject_fa as evidence = protein (miniprot.tsv, report.tsv, the GFF).
 ## transdecoder_pep: TransDecoder's .pep for the same transcripts (ORFs of "type:complete" are
 ##   used, with the coordinates in their headers). Blank: the longest complete ORF of each

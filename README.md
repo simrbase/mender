@@ -612,7 +612,7 @@ Columns 1–19 are identical to `merge_candidates.txt`. Three columns are added:
 12:n_ref_hits           number of distinct reference hits found
 13:miniprot             SUPPORTED | NOT_SUPPORTED:<reason> | not_run (step 6 rebuild)
 14:rebuild_ref          reference the step 6 rebuild used (best-ranked candidate if NOT_SUPPORTED)
-15:evidence             own_transcript | protein: what the rebuilt model was built from ("." if not rebuilt)
+15:evidence             own_transcript | own_transcript_orf | protein: what the rebuilt model was built from ("." if not rebuilt)
 16:translation_flag     OK | FRAMESHIFT_DETECTED
 17:source_flags         flag column from the merge table (step 4/5)
 18:fail_reasons         pipe-sep reasons for FAIL, or "."
@@ -727,13 +727,16 @@ Leave them out of `subject_fa`, which holds the proteins of other species.
   pieces; at most half of the candidates are own ORFs while other references remain.
 - **Step 6** aligns the transcript itself to the merged locus (minimap2, spliced, nucleotides).
   It is used when it matches at `min_transcript_identity` (0.95) or more, its ORF lies in the
-  genome with no insertion or deletion, and the CDS reads in the genome from ATG to stop with
-  no stop in between. The model takes the transcript's exons: its own start, stop and UTRs.
+  genome over its whole length, and the CDS reads in the genome from ATG to stop with
+  no stop in between (an insertion or deletion against the transcript is accepted when the
+  genome still reads that way; the gene then carries `transcript_orf_indel=yes`). The model takes the transcript's exons: its own start, stop and UTRs.
   The other rules are those of every rebuild (every piece shares CDS with the model and keeps
   half of its own, neighbours absorbed or the reference fails). When no own transcript holds,
   the proteins of `subject_fa` are tried with miniprot.
 - **Evidence.** `miniprot.tsv` and `report.tsv` have an `evidence` column, and the gene a
-  `rebuild_evidence` attribute: `own_transcript` or `protein`. `refs_failed` in
+  `rebuild_evidence` attribute: `own_transcript` (the transcript aligned as nucleotides),
+  `own_transcript_orf` (the transcript did not align as a whole; its ORF's protein was aligned
+  with miniprot, at the same 95% rule; CDS only) or `protein` (a protein of `subject_fa`). `refs_failed` in
   `miniprot.tsv` lists every reference tried before and why it failed.
 
 IsoSeq can be used both ways at once: its transcripts (or their ORFs) in `transcripts_fa`,

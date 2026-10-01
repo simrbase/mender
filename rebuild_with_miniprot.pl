@@ -85,6 +85,14 @@ use Getopt::Long;
 ## cross-product), the gene records placeholder_transcripts=, source_isoforms=<gene>:<n>, and
 ## isoforms_not_used= (the multi-isoform source transcripts nothing was taken from), so no
 ## isoform is dropped silently.
+## Own transcripts (--transcripts_fa, --transcript_orfs): a candidate that is an ORF of the
+## species' own transcripts is rebuilt from the TRANSCRIPT, aligned as nucleotides (minimap2
+## -x splice): the ORF at >= --min_transcript_identity (0.95), aligned over its whole length,
+## and reading in the genome from ATG to stop. The model takes the transcript's exons (its
+## start, stop and UTRs): rebuild_evidence=own_transcript, model_source=transcript. When the
+## transcript does not align as a whole, the ORF's protein is tried with miniprot under the
+## same identity rule: rebuild_evidence=own_transcript_orf (CDS only). A protein of another
+## species: rebuild_evidence=protein.
 ## Attributes on the gene (and mRNA): miniprot_support=SUPPORTED|NOT_SUPPORTED:<reason>,
 ## miniprot_ref, miniprot_ref_rank (1 = best-ranked candidate), miniprot_refs_tried,
 ## miniprot_prot_cov, miniprot_identity, miniprot_positive.
@@ -525,7 +533,7 @@ sub set_phases {
 # Align one reference protein to the region and judge the Rank=1 alignment.
 # Returns { ref, result, reason, prot_len, prot_cov, identity, positive, fs, st, gcds, covered, stop }.
 sub try_reference {
-    my ($g, $ref, $region_fa, $r_start, $region) = @_;
+    my ($g, $ref, $region_fa, $r_start, $region, $own) = @_;
     my %try = (ref => $ref, prot_len => length $ref_seq{$ref});
     my $prot_fa = "$scratch/mp_prot.$$.fa";
     open my $pf, ">", $prot_fa or die "cant write $prot_fa: $!\n";
@@ -577,8 +585,9 @@ sub try_reference {
     $try{gcds} = \@gcds;
 
     $try{strand} = $mrna->[6];
-    $try{min_identity} = $min_identity;
-    $try{evidence} = "protein";
+    # an own transcript's ORF aligned as protein keeps the own-transcript identity rule
+    $try{min_identity} = $own ? $min_transcript_identity : $min_identity;
+    $try{evidence} = $own ? "own_transcript_orf" : "protein";
     return judge(\%try, $g, $ref);
 }
 
@@ -686,9 +695,14 @@ sub judge {
 }
 
 # Align one of the species' own transcripts (nucleotides, spliced, minimap2) to the region and
-# build the model from it: the transcript's exons, with its ORF as the CDS. The ORF must be
-# aligned over its whole length with no insertion or deletion, at >= --min_transcript_identity,
-# and the CDS it gives must read in the GENOME from ATG to stop with no stop in between.
+# build the model from it: the transcript's exons, with its ORF as the CDS. The ORF must align
+# at >= --min_transcript_identity (identical bases over the ORF's alignment columns: UTRs and
+# a chimeric tail of an assembled transcript do not count), over its whole length
+# (orf_partly_aligned otherwise), and the CDS it gives must read in the GENOME from ATG to stop with no stop in
+# between (orf_broken_in_genome otherwise). The test is on the genome's own bases, so an
+# insertion or deletion between transcript and genome inside the ORF is accepted when the
+# genome still reads cleanly (a codon more or less, or an error in the transcript); the gene
+# then carries transcript_orf_indel=yes.
 # Returns the same hash as try_reference, plus tx_exons and transcript.
 sub try_transcript {
     my ($g, $ref, $region_fa, $r_start, $region, $region_seq) = @_;
@@ -711,7 +725,7 @@ sub try_transcript {
     print $qf ">query\n$dna\n";
     close $qf;
     my $err_file = "$scratch/mp_err.$$.txt";
-    my @out = `$minimap2_bin -x splice -c --secondary=no -t $threads $region_fa $query_fa 2>$err_file`;
+    my @out = `$minimap2_bin -x splice -c --eqx --secondary=no -t $threads $region_fa $query_fa 2>$err_file`;
     my $status = $?;
     unlink $query_fa;
     if ($status != 0) {
@@ -737,13 +751,12 @@ sub try_transcript {
         return \%try;
     }
     my ($query_start, $query_end, $strand, $target_start, $matches, $block_length) = @best[2, 3, 4, 7, 9, 10];
-    $try{identity} = sprintf("%.4f", $block_length ? $matches / $block_length : 0);
-    $try{positive} = $try{identity};
     $try{strand}   = $strand;
 
     # walk the alignment: target blocks of the exons, and of the ORF's bases
     my (@exon_blocks, @cds_blocks);   # [from, to) on the region, 0-based
     my ($orf_aligned, $orf_indel) = (0, 0);
+    my ($orf_identical, $orf_columns) = (0, 0);   # identity over the ORF: identical bases / alignment columns
     my $target = $target_start;
     my $query  = $strand eq "+" ? $query_start : $query_end;   # on -, the query is read from its end downwards
     my $exon_open;
@@ -760,16 +773,30 @@ sub try_transcript {
                 if (@cds_blocks && $cds_blocks[-1][1] == $t_from) { $cds_blocks[-1][1] = $t_to }
                 else { push @cds_blocks, [$t_from, $t_to] }
                 $orf_aligned += $to - $from;
+                $orf_columns += $to - $from;
+                $orf_identical += $to - $from if $op eq "=";
             }
             $exon_open //= $target;
             $target += $length;
             $query = $strand eq "+" ? $query + $length : $query - $length;
         } elsif ($op eq "I") {
             my ($q_from, $q_to) = $strand eq "+" ? ($query, $query + $length) : ($query - $length, $query);
-            $orf_indel = 1 if $q_to > $orf_from && $q_from < $orf_to;
+            if ($q_to > $orf_from && $q_from < $orf_to) {
+                # transcript bases the genome lacks: counted as placed, nothing added to the CDS
+                $orf_indel = 1;
+                my $from = $q_from > $orf_from ? $q_from : $orf_from;
+                my $to   = $q_to   < $orf_to   ? $q_to   : $orf_to;
+                $orf_aligned += $to - $from;
+                $orf_columns += $to - $from;
+            }
             $query = $strand eq "+" ? $query + $length : $query - $length;
         } elsif ($op eq "D") {
-            $orf_indel = 1 if $query > $orf_from && $query < $orf_to;
+            if ($query > $orf_from && $query < $orf_to) {
+                # genome bases the transcript lacks, inside the ORF: part of the genome's CDS
+                $orf_indel = 1;
+                $cds_blocks[-1][1] = $target + $length if @cds_blocks && $cds_blocks[-1][1] == $target;
+                $orf_columns += $length;
+            }
             $exon_open //= $target;
             $target += $length;
         } elsif ($op eq "N") {
@@ -780,6 +807,8 @@ sub try_transcript {
     }
     push @exon_blocks, [$exon_open, $target] if defined $exon_open;
     $try{prot_cov} = $orf_aligned / ($orf_to - $orf_from);
+    $try{identity} = sprintf("%.4f", $orf_columns ? $orf_identical / $orf_columns : 0);
+    $try{positive} = $try{identity};
 
     # to genome coordinates (1-based, inclusive): [start, end, strand, phase]
     my @gcds;
@@ -794,8 +823,9 @@ sub try_transcript {
     }
 
     my @extra;
-    push @extra, "orf_indel" if $orf_indel;
-    if (!$orf_indel && $orf_aligned == $orf_to - $orf_from) {
+    if ($orf_aligned < $orf_to - $orf_from) {
+        push @extra, "orf_partly_aligned";
+    } else {
         # the CDS as the genome has it, 5' to 3'
         my $coding = "";
         for my $block (@cds_blocks) { $coding .= substr($region_seq, $block->[0], $block->[1] - $block->[0]) }
@@ -803,6 +833,7 @@ sub try_transcript {
         my $protein = translate_dna($coding);
         my $clean = length($coding) % 3 == 0 && $protein =~ /^M[^*]*\*$/;
         push @extra, "orf_broken_in_genome" unless $clean;
+        $try{orf_indel} = 1 if $orf_indel && $clean;
     }
     $try{extra_why} = \@extra;
     return judge(\%try, $g, $ref);
@@ -851,8 +882,20 @@ for my $item (@order) {
     my ($chosen, $first, $rank, $tried) = (undef, undef, 0, 0);
     my @failed;   # "reference=reason" of every candidate tried that did not support the merge
     for my $i (0 .. $#refs) {
-        my $try = $own_orf{ $refs[$i] } ? try_transcript($g, $refs[$i], $region_fa, $r_start, $region, $region_seq)
-                                        : try_reference($g, $refs[$i], $region_fa, $r_start, $region);
+        my $try;
+        if ($own_orf{ $refs[$i] }) {
+            $try = try_transcript($g, $refs[$i], $region_fa, $r_start, $region, $region_seq);
+            # The transcript did not align as a whole (a short terminal exon, a gap in the
+            # assembly, a transcript reaching past the region): its ORF's protein is tried with
+            # miniprot, under the same identity rule. The model is then the CDS alone.
+            if ($try->{result} ne "SUPPORTED" && $try->{reason} =~ /^(?:no_alignment|orf_not_aligned|transcript_not_in_fasta)$|orf_partly_aligned/) {
+                my $nucleotide_reason = $try->{reason};
+                $try = try_reference($g, $refs[$i], $region_fa, $r_start, $region, 1);
+                $try->{reason} = "transcript:$nucleotide_reason;orf_protein:$try->{reason}" if $try->{result} ne "SUPPORTED";
+            }
+        } else {
+            $try = try_reference($g, $refs[$i], $region_fa, $r_start, $region);
+        }
         $tried++;
         $first //= $try;
         if ($try->{result} eq "SUPPORTED") { ($chosen, $rank) = ($try, $i + 1); last }
@@ -1028,6 +1071,7 @@ for my $item (@order) {
 
     $attrs .= ";start_codon=$start_note;stop_codon=$end_note;utr5=$utr_note{5};utr3=$utr_note{3}";
     $attrs .= ";rebuild_evidence=$use->{evidence}";
+    $attrs .= ";transcript_orf_indel=yes" if $use->{orf_indel};
     my $model_source = $use->{tx_exons} ? "transcript" : "miniprot";
     $n_from_transcript++ if $use->{tx_exons};
 
