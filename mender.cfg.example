@@ -473,6 +473,11 @@ min_piece_kept = 0.50
 ## overlapped gene makes the merge NOT_SUPPORTED with that reference.
 min_in_frame = 0.50
 
+## min_inside: a neighbouring gene with no DIAMOND hit is also absorbed when at least this
+## fraction of its CDS lies inside the model's CDS, in any reading frame (a short ORF called
+## on top of a coding exon of the gene).
+min_inside = 0.90
+
 ## max_refs: how many of the ranked reference candidates to try. Every candidate tiles
 ## the fragments, and SUPPORTED still needs one alignment over every fragment, so trying
 ## more does not let a false merge through (Congeria negative control). The candidates are

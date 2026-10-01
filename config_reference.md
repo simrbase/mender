@@ -99,6 +99,7 @@ The MSA junction scoring keys (`min_junction_score`, `no_msa`, `aligner`, `w_con
 | `min_identity` | Minimum identity of the miniprot alignment | `0.50` | Under it the reference is a distant relative or a paralog's transcript |
 | `min_piece_kept` | Fraction of each source gene's CDS the rebuilt model must keep | `0.50` | A piece cut down to less is a gene trimmed to fit its neighbour |
 | `min_in_frame` | A neighbouring gene with no DIAMOND hit is absorbed when the model reads this fraction of its CDS in frame | `0.50` | A neighbour that hits the model's reference is absorbed; any other overlapped gene makes the merge NOT_SUPPORTED |
+| `min_inside` | A neighbouring gene with no DIAMOND hit is also absorbed when this fraction of its CDS lies inside the model's CDS, in any frame | `0.90` | A short ORF called on top of a coding exon |
 | `max_refs` | How many ranked reference candidates (`rebuild_candidates`, best first) to try | `10` (all written) | The first SUPPORTED one is used; `rebuild_ref` (miniprot.tsv, report.tsv), `miniprot_ref_rank` / `miniprot_refs_tried` record which and how many |
 
 ---

@@ -58,7 +58,10 @@ use Getopt::Long;
 ## between and reaches it. Such a gene is ABSORBED into the merge when
 ##   - it has a DIAMOND hit (step 2, --diamond) to the reference the model is built from, or
 ##   - it has no DIAMOND hit at all and the model reads >= --min_in_frame (0.50) of its CDS
-##     in the same reading frame (a small model sitting on an exon of the gene).
+##     in the same reading frame (a small model sitting on an exon of the gene), or
+##   - it has no DIAMOND hit at all and >= --min_inside (0.90) of its CDS lies inside the
+##     model's CDS, in any frame (a short ORF called on top of a coding exon, in another
+##     frame: no similarity to anything, and two genes do not share an exon on one strand).
 ## Any other overlapped gene is a gene of its own: overlaps_other_gene:<id>, NOT_SUPPORTED
 ## with this reference (the next candidate is tried). A gene of another merge, or one
 ## already absorbed by another merge, also blocks (overlaps_merged_gene, overlaps_absorbed_gene).
@@ -99,7 +102,7 @@ use Getopt::Long;
 ##        --ref_fa ref.fa --genome_fa genome.fa --out merges.miniprot.gff --report miniprot.tsv
 ##        [--flank 5000] [--min_prot_cov 0.80] [--miniprot_bin miniprot] [--samtools_bin samtools]
 ##        [--threads 1] [--scratch DIR] [--max_refs 10] [--min_identity 0.50]
-##        [--min_piece_kept 0.50] [--diamond diamond.out] [--min_in_frame 0.50]
+##        [--min_piece_kept 0.50] [--diamond diamond.out] [--min_in_frame 0.50] [--min_inside 0.90]
 
 my ($merged_gff, $merge_table, $ref_fa, $genome_fa, $out_gff, $report, $removed_gff);
 my $flank        = 5000;
@@ -111,6 +114,7 @@ my $scratch      = ".";
 my $min_identity   = 0.50;   # miniprot alignment identity a reference must reach
 my $min_piece_kept = 0.50;   # fraction of each source gene's CDS the model must keep
 my $min_in_frame   = 0.50;   # a neighbour with no DIAMOND hit is absorbed when this much of its CDS is read in frame
+my $min_inside     = 0.90;   # ... or when this much of its CDS lies inside the model's CDS, in any frame
 my $diamond;                 # step 2's DIAMOND output: which references each gene hits (neighbour check)
 my $max_refs     = 10;   # = the candidates find_split_genes.pl writes; often several isoforms of one gene
 GetOptions(
@@ -131,6 +135,7 @@ GetOptions(
     "min_identity=f"   => \$min_identity,
     "min_piece_kept=f" => \$min_piece_kept,
     "min_in_frame=f"   => \$min_in_frame,
+    "min_inside=f"     => \$min_inside,
     "diamond=s"        => \$diamond,
 ) or die "Error in options\n";
 for my $required ([merged_gff => $merged_gff], [removed_gff => $removed_gff], [merge_table => $merge_table], [ref_fa => $ref_fa],
@@ -583,7 +588,10 @@ sub try_reference {
                 }
                 my $longest = longest_other_tx($other);
                 my $fraction = defined $longest ? in_frame_fraction($model_positions, $other_tx_cds{$longest}, $g->{strand}) : 0;
-                if ($fraction >= $min_in_frame) { push @absorb, $other } else { push @blocked, "overlaps_other_gene:$other" }
+                my $longest_length = defined $longest ? cds_length(@{ $other_tx_cds{$longest} }) : 0;
+                my $inside = $longest_length ? shared_bases($other_tx_cds{$longest}, \@gcds) / $longest_length : 0;
+                if ($fraction >= $min_in_frame || $inside >= $min_inside) { push @absorb, $other }
+                else { push @blocked, "overlaps_other_gene:$other" }
             } else {
                 push @blocked, "overlaps_other_gene:$other";   # it hits other references, not this one
             }

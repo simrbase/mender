@@ -1057,6 +1057,46 @@ close SUMMARY;
 close DETAIL;
 
 # ---------------------------------------------------------------------------
+# Tandem copies: in an array of copies of one gene, each split in two (A1 B1 A2 B2),
+# A1 tiles with its own B1 and also with B2, the same part of the next copy. That far
+# pair links the copies into one chain, the copies overlap on the reference
+# (PIECES_OVERLAP) and the whole chain is skipped, the real A1+B1 merge with it.
+# A pair that skips over genes is dropped when one of its genes already tiles with a
+# nearer gene in between that is a copy of the other (pieces_overlap_ref: the two align
+# to the same region of a reference). The nearer partner is the gene's own piece.
+# The dropped pairs stay in split_genes_summary.txt and split_genes_detail.txt.
+# ---------------------------------------------------------------------------
+my $n_copy_pairs = 0;
+{
+    my %tiles;   # g1 -> { g2 => 1 }, genome order
+    for my $pair (@all_pairs) { $tiles{ $pair->{g1} }{ $pair->{g2} } = 1 }
+    my @kept_pairs;
+    for my $pair (@all_pairs) {
+        my ($g1, $g2) = ($pair->{g1}, $pair->{g2});
+        my $far_copy = 0;
+        if ($pair->{gdist} > 1) {
+            for my $between_rank ($rank{$g1} + 1 .. $rank{$g2} - 1) {
+                my $between = $all_sorted[$between_rank];
+                if (($tiles{$g1}{$between} && defined pieces_overlap_ref($between, $g2))
+                    || ($tiles{$between}{$g2} && defined pieces_overlap_ref($g1, $between))) {
+                    $far_copy = 1;
+                    last;
+                }
+            }
+        }
+        if ($far_copy) {
+            $n_copy_pairs++;
+            delete $pair_tiling{"$g1\t$g2"};
+            delete $pair_overhang{"$g1\t$g2"};
+            delete $pair_dist{"$g1\t$g2"};
+            next;
+        }
+        push @kept_pairs, $pair;
+    }
+    @all_pairs = @kept_pairs;
+}
+
+# ---------------------------------------------------------------------------
 # Chain pairs into multi-gene merge candidates using union-find.
 # Any two pairs that share a gene are merged into one group.
 # Example: pair A-B and pair B-C both contain B, so they become group A,B,C.
@@ -1592,7 +1632,8 @@ for my $chain (sort by_chain_position @chains) {
 close MERGE;
 
 print STDERR "Tiling tests skipped (pieces in the wrong order for the strand): $n_not_collinear\n";
-print STDERR "Gene pairs reported: ",  scalar @all_pairs,       "\n";
+print STDERR "Pairs dropped (the far gene is a copy of a nearer tiling partner): $n_copy_pairs\n";
+print STDERR "Gene pairs chained:  ",  scalar @all_pairs,       "\n";
 print STDERR "Chains before refine: ", scalar @chains,          "\n";
 print STDERR "Chains trimmed:       ", $n_trimmed,              "\n";
 print STDERR "Chains split:         ", $n_split,                "\n";
