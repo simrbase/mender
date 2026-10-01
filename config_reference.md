@@ -13,6 +13,9 @@ section. Copy `mender.cfg.example` to a project-specific name before editing.
 | `genome_fa` | Path to genome sequence FASTA | — | Required for step 8 (translation validation) only |
 | `proteome_fa` | Query protein FASTA (translated gene models) | — | Internal stop codons removed automatically in step 1 |
 | `subject_fa` | Reference proteome FASTA (diamond database) | — | Prefer a well-annotated, phylogenetically close species. See README for selection guidance |
+| `transcripts_fa` | The species' OWN transcripts, nucleotide FASTA (Trinity, IsoSeq) | _(blank)_ | Their complete ORFs join the reference set; step 6 aligns the transcripts themselves (minimap2) and tries them first. Do not also put their proteins in `subject_fa` |
+| `transdecoder_pep` | TransDecoder `.pep` for `transcripts_fa` | _(blank)_ | ORFs of `type:complete` are used. Blank = the longest complete ORF of each transcript |
+| `transcript_min_orf_aa` | Shortest ORF taken from a transcript | `100` | — |
 | `isoseq_gff` | IsoSeq long-read transcript GFF (mRNA features) | _(blank)_ | Leave blank to skip steps 3 and 5 |
 
 ---
@@ -63,7 +66,7 @@ section. Copy `mender.cfg.example` to a project-specific name before editing.
 | `large_span_warn` | Genomic span (bp) above which `LARGE_SPAN` is flagged | `500000` | 0 = disable |
 | `large_span_hard` | Genomic span (bp) above which `LARGE_SPAN_EXTREME` is flagged | `2000000` | 0 = disable |
 | `max_dist` | Maximum gene rank positions between two candidate fragments to be considered a tiling pair | `4` | Nested genes excluded from the rank. Values above 4 substantially increase `SKIPPED_GENE` candidates |
-| `wiggle` | Maximum allowed gap or overlap (aa) between two fragment alignments on the reference protein | `15` | Positive = gap; negative = overlap. Increase for distant reference proteomes |
+| `wiggle` | Maximum allowed gap or overlap (aa) between two fragment alignments on the reference protein | `50` | Positive = gap; negative = overlap. Increase for distant reference proteomes |
 | `asym_threshold` | Tiling-hit count on the strong side of a junction needed to trigger asymmetric trimming | `6` | Only applies when `asym_trim = yes` |
 | `low_cov_thresh` | `tiling_cov_pct` (coverage of the tiling reference by the best pair) below which `LOW_COV` is assigned | `60` | Controls the flag only; candidates are not removed unless `LOW_COV` is in `skip_flags` |
 | `frag_min_qcov` | Minimum % of the query protein a fragment hit must cover (qcovhsp) | `30` | Removes pure domain-sharing hits from the fragment pool. The old default 60 also dropped real splits whose piece carries sequence the reference lacks (Chamaeleo: 114 kept merges more at 30); the rebuild and step 8 judge each merge. 0 = off |
@@ -100,6 +103,7 @@ The MSA junction scoring keys (`min_junction_score`, `no_msa`, `aligner`, `w_con
 | `min_piece_kept` | Fraction of each source gene's CDS the rebuilt model must keep | `0.50` | A piece cut down to less is a gene trimmed to fit its neighbour |
 | `min_in_frame` | A neighbouring gene with no DIAMOND hit is absorbed when the model reads this fraction of its CDS in frame | `0.50` | A neighbour that hits the model's reference is absorbed; any other overlapped gene makes the merge NOT_SUPPORTED |
 | `min_inside` | A neighbouring gene with no DIAMOND hit is also absorbed when this fraction of its CDS lies inside the model's CDS, in any frame | `0.90` | A short ORF called on top of a coding exon |
+| `min_transcript_identity` | Identity an own transcript must reach on the merged locus | `0.95` | Under it the transcript belongs to another locus |
 | `max_refs` | How many ranked reference candidates (`rebuild_candidates`, best first) to try | `10` (all written) | The first SUPPORTED one is used; `rebuild_ref` (miniprot.tsv, report.tsv), `miniprot_ref_rank` / `miniprot_refs_tried` record which and how many |
 
 ---
@@ -116,4 +120,5 @@ The MSA junction scoring keys (`min_junction_score`, `no_msa`, `aligner`, `w_con
 | `gffread_bin` | Path to `gffread` executable | _(blank = `$PATH`)_ | — |
 | `miniprot_bin` | Path to `miniprot` executable | _(blank = `$PATH`)_ | Needed when `run_miniprot = yes` |
 | `samtools_bin` | Path to `samtools` executable | _(blank = `$PATH`)_ | Needed when `run_miniprot = yes` (region extraction) |
+| `minimap2_bin` | Path to `minimap2` executable | _(blank = `$PATH`)_ | Needed when `transcripts_fa` is set |
 | `perl_bin` | Path to `perl` executable | _(blank = `$PATH`)_ | — |

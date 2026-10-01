@@ -104,6 +104,11 @@ my $proteome_fa   = cfg("input", "proteome_fa");
 my $subject_fa    = cfg("input", "subject_fa");
 my $genome_fa     = cfg("input", "genome_fa");
 my $isoseq_gff    = cfg("input", "isoseq_gff");
+# the species' OWN transcripts (nucleotides: a Trinity assembly, IsoSeq transcripts), kept
+# apart from the proteins of other species in subject_fa; optional
+my $transcripts_fa   = cfg("input", "transcripts_fa");
+my $transdecoder_pep = cfg("input", "transdecoder_pep");
+my $transcript_min_orf_aa = cfg("input", "transcript_min_orf_aa", "100");
 
 # output
 my $workdir        = cfg("output", "workdir",      "mender_workdir");
@@ -148,7 +153,7 @@ my $asym_trim          = cfg("merge_filters", "asym_trim",          "yes");
 my $large_span_warn    = cfg("merge_filters", "large_span_warn",    "500000");
 my $large_span_hard    = cfg("merge_filters", "large_span_hard",    "2000000");
 my $max_dist           = cfg("merge_filters", "max_dist",           "4");
-my $wiggle             = cfg("merge_filters", "wiggle",             "15");
+my $wiggle             = cfg("merge_filters", "wiggle",             "50");
 my $asym_threshold     = cfg("merge_filters", "asym_threshold",     "6");
 my $low_cov_thresh     = cfg("merge_filters", "low_cov_thresh",     "60");
 my $frag_min_qcov      = cfg("merge_filters", "frag_min_qcov",      "30");
@@ -177,6 +182,7 @@ my $mp_min_identity   = cfg("miniprot", "min_identity",   "0.50");
 my $mp_min_piece_kept = cfg("miniprot", "min_piece_kept", "0.50");
 my $mp_min_in_frame   = cfg("miniprot", "min_in_frame",   "0.50");
 my $mp_min_inside     = cfg("miniprot", "min_inside",     "0.90");
+my $mp_min_tx_identity = cfg("miniprot", "min_transcript_identity", "0.95");
 
 # config keys of the MSA junction scoring, removed 2026-09-28 (it did not separate
 # false merges from real ones): accepted but ignored, with a warning
@@ -198,6 +204,7 @@ my $agat_bin     = cfg("paths", "agat_bin",     "") || "agat_convert_sp_gxf2gxf.
 my $gffread_bin  = cfg("paths", "gffread_bin",  "") || "gffread";
 my $miniprot_bin = cfg("paths", "miniprot_bin", "") || "miniprot";
 my $samtools_bin = cfg("paths", "samtools_bin", "") || "samtools";
+my $minimap2_bin = cfg("paths", "minimap2_bin", "") || "minimap2";
 my $perl_bin     = cfg("paths", "perl_bin",     "") || "perl";
 
 # ---------------------------------------------------------------------------
@@ -236,6 +243,7 @@ my $perl_bin     = cfg("paths", "perl_bin",     "") || "perl";
     my %numeric = (
         threads              => $threads,
         max_target_seqs      => $max_target_seqs,
+        transcript_min_orf_aa => $transcript_min_orf_aa,
         min_tiling           => $min_tiling,
         min_cov              => $min_cov,
         max_dist             => $max_dist,
@@ -266,6 +274,7 @@ my $perl_bin     = cfg("paths", "perl_bin",     "") || "perl";
         min_piece_kept     => $mp_min_piece_kept,
         min_in_frame       => $mp_min_in_frame,
         min_inside         => $mp_min_inside,
+        min_transcript_identity => $mp_min_tx_identity,
         overlap_min_frac   => $overlap_min_frac,
     );
     for my $key (sort keys %zeroone) {
@@ -309,7 +318,14 @@ my $perl_bin     = cfg("paths", "perl_bin",     "") || "perl";
 
 # intermediate file paths
 my $clean_fa         = "$workdir/protein.nostops.fa";
-my $diamond_db       = "$db_dir/subject.dmnd";
+# With own transcripts, their complete ORFs (prepare_transcripts.pl) join subject_fa as the
+# reference set of every step: detection sees their proteins, the rebuild aligns the
+# transcripts themselves. That set is this run's own, so its database is in the workdir.
+my $own_orfs_fa      = "$workdir/own_orfs.fa";
+my $own_orfs_tsv     = "$workdir/own_orfs.tsv";
+my $reference_fa     = $transcripts_fa ? "$workdir/subject_plus_own.fa"   : $subject_fa;
+my $diamond_db       = $transcripts_fa ? "$workdir/subject_plus_own.dmnd" : "$db_dir/subject.dmnd";
+my $prepare_tx_script = "$scripts_dir/prepare_transcripts.pl";
 my $diamond_out      = "$workdir/diamond.out";
 my $genes_gff        = "$workdir/models.gene.gff";
 my $isoseq_mrna_gff  = "$workdir/isoseq.mrna.gff";
@@ -467,6 +483,7 @@ print "-" x 60, "\n";
 print "Input GFF:       $gff\n";
 print "Proteome FA:     $proteome_fa\n";
 print "Subject FA:      $subject_fa\n";
+print "Own transcripts: ", ($transcripts_fa ? $transcripts_fa . ($transdecoder_pep ? " (ORFs: $transdecoder_pep)" : " (ORFs: longest complete ORF per transcript)") : "none"), "\n";
 print "IsoSeq GFF:      ", ($isoseq_gff || "(not provided)"), "\n";
 print "Run dir:         $run_dir\n";
 print "Run workdir:     $run_workdir\n";
@@ -519,6 +536,7 @@ print "=" x 60, "\n";
     my $need_mp = $run_miniprot !~ /^no$/i && $run_steps{6};
     push @checks, [$miniprot_bin, "miniprot", $need_mp];
     push @checks, [$samtools_bin, "samtools", $need_mp];
+    push @checks, [$minimap2_bin, "minimap2", $need_mp && $transcripts_fa];
 
     # agat: step 9, only if run_agat = yes
     push @checks, [$agat_bin,     "agat",     $run_agat !~ /^no$/i && $run_steps{9}];
@@ -605,6 +623,22 @@ if ($run_steps{1}) {
             );
         }
     });
+
+    # own transcripts: their complete ORFs, and the reference set subject_fa + those ORFs
+    if ($transcripts_fa) {
+        check_file($transcripts_fa,   "transcripts_fa");
+        check_file($transdecoder_pep, "transdecoder_pep") if $transdecoder_pep;
+        check_file($subject_fa,       "subject_fa");
+        check_file($prepare_tx_script, "prepare_transcripts.pl");
+        shared_step([$own_orfs_fa, $own_orfs_tsv, $reference_fa], "Own transcript ORFs", sub {
+            run_cmd("$perl_bin $prepare_tx_script --transcripts_fa $transcripts_fa"
+                  . ($transdecoder_pep ? " --transdecoder_pep $transdecoder_pep" : "")
+                  . " --min_aa $transcript_min_orf_aa --out_orfs $own_orfs_fa --out_table $own_orfs_tsv",
+                    "Complete ORFs of the own transcripts");
+            run_cmd("cat $subject_fa $own_orfs_fa > $reference_fa",
+                    "Reference set: subject_fa plus the own transcript ORFs");
+        });
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -620,7 +654,7 @@ if ($run_steps{2}) {
 
     shared_step([$diamond_db], "Build diamond database", sub {
         run_cmd(
-            "$diamond_bin makedb --in $subject_fa --db $diamond_db",
+            "$diamond_bin makedb --in $reference_fa --db $diamond_db",
             "Build diamond database"
         );
     });
@@ -690,9 +724,10 @@ if ($run_steps{4}) {
         ($low_cov_thresh   ? "--low_cov_thresh $low_cov_thresh "         : "") .
         "--frag_min_qcov $frag_min_qcov --ref_min_qcov $ref_min_qcov --end_tol $end_tol --max_evalue $evalue " .
         "--overlap_min_frac $overlap_min_frac --overlap_min_qcov $overlap_min_qcov " .
+        ($transcripts_fa ? "--own_refs $own_orfs_tsv " : "") .
         "$diamond_out " .
         "$gff " .
-        "$subject_fa " .
+        "$reference_fa " .
         "$clean_fa",
         "Find split gene candidates"
     );
@@ -769,11 +804,13 @@ if ($run_steps{6}) {
         run_cmd("mv $output_gff $placeholder_gff", "Keep the placeholder merged models");
         run_cmd("$perl_bin $miniprot_script"
               . " --merged_gff $placeholder_gff --removed_gff $removed_gff"
-              . " --merge_table $validated_table --ref_fa $subject_fa --genome_fa $genome_fa"
+              . " --merge_table $validated_table --ref_fa $reference_fa --genome_fa $genome_fa"
               . " --out $output_gff --report $run_dir/miniprot.tsv --scratch $run_workdir"
               . " --flank $mp_flank --min_prot_cov $mp_min_prot_cov --max_refs $mp_max_refs --threads $threads"
               . " --min_identity $mp_min_identity --min_piece_kept $mp_min_piece_kept --min_in_frame $mp_min_in_frame --min_inside $mp_min_inside"
               . (-s $diamond_out ? " --diamond $diamond_out" : "")
+              . ($transcripts_fa ? " --transcripts_fa $transcripts_fa --transcript_orfs $own_orfs_tsv"
+                                 . " --minimap2_bin $minimap2_bin --min_transcript_identity $mp_min_tx_identity" : "")
               . " --miniprot_bin $miniprot_bin --samtools_bin $samtools_bin",
               "Rebuild merged genes with miniprot");
     }
@@ -865,7 +902,7 @@ if ($run_steps{8}) {
     my $tv_cmd = "$perl_bin $transl_script"
         . " --merged_gff $output_gff"
         . " --genome_fa $genome_fa"
-        . " --ref_fa $subject_fa"
+        . " --ref_fa $reference_fa"
         . " --diamond_db $diamond_db"
         . " --merge_table $validated_table"
         . " --out $tv_out"
@@ -1191,6 +1228,8 @@ if ($run_steps{10}) {
     $r->("genome_fa:       $genome_fa");
     $r->("proteome_fa:     $proteome_fa");
     $r->("subject_fa:      $subject_fa");
+    $r->("transcripts_fa:  " . ($transcripts_fa || "none"));
+    $r->("transdecoder_pep: " . ($transdecoder_pep || "none")) if $transcripts_fa;
     $r->("isoseq_gff:      " . ($isoseq_gff || "(not provided)"));
 
     $h->("OUTPUT");
@@ -1253,6 +1292,7 @@ if ($run_steps{10}) {
     $r->("  min_piece_kept:             $mp_min_piece_kept");
     $r->("  min_in_frame:               $mp_min_in_frame");
     $r->("  min_inside:                 $mp_min_inside");
+    $r->("  min_transcript_identity:    $mp_min_tx_identity");
     $r->("  max_refs:                   $mp_max_refs");
     $r->("  run_dir:                    $run_dir");
     $r->("  run_workdir:                $run_workdir");

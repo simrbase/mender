@@ -335,6 +335,75 @@ if (system("which gffread > /dev/null 2>&1") == 0 && system("which diamond > /de
   print "SKIP S1: gffread / diamond not in PATH\n";
 }
 
+# ---- T1-T3: the species' own transcript as the reference (nucleotides, minimap2)
+if (system("which minimap2 > /dev/null 2>&1") == 0) {
+  # the gene's mRNA: 40 nt of 5' UTR, the four exons, 50 nt of 3' UTR (UTRs = the genome next to the gene)
+  my $utr5 = substr($chr{chrS}, $e0s - 41, 40);
+  my $utr3 = substr($chr{chrS}, $e3e, 50);
+  my $mrna = $utr5 . join('', @exon_seq) . $utr3;
+  my ($orf_start, $orf_end) = (41, 40 + length $gene_cds);
+  (my $mrna_rc = reverse $mrna) =~ tr/ACGT/TGCA/;
+  # the same mRNA with every 12th base of the ORF changed (about 92% identical): another locus's transcript
+  my $mrna_far = $mrna;
+  for (my $pos = 40 + 6; $pos < 40 + length($gene_cds) - 6; $pos += 12) {
+    my $base = substr($mrna_far, $pos, 1);
+    substr($mrna_far, $pos, 1) = $base eq 'A' ? 'C' : 'A';
+  }
+  write_file("$dir/tx.fa", ">TX1\n$mrna\n>TX2\n$mrna_rc\n>TX3\n$mrna_far\n");
+  my $table_header = join("\t", qw(orf_id transcript start end strand aa same_orf_as)) . "\n";
+  my ($rc_start, $rc_end) = (length($mrna) - $orf_end + 1, length($mrna) - $orf_start + 1);
+  write_file("$dir/tx_orfs.tsv", $table_header
+    . join("\t", 'TX1.orf', 'TX1', $orf_start, $orf_end, '+', 240, '.') . "\n"
+    . join("\t", 'TX2.orf', 'TX2', $rc_start, $rc_end, '-', 240, '.') . "\n"
+    . join("\t", 'TX3.orf', 'TX3', $orf_start, $orf_end, '+', 240, '.') . "\n");
+  write_file("$dir/ref_tx.fa", ">REFP description:the gene's own protein\n$protein\n>TX1.orf\n$protein\n>TX2.orf\n$protein\n>TX3.orf\n$protein\n");
+  my $cols = join("\t", qw(merge_id genes_in_order flag max_tiling_hits tiling_cov_pct tiling_ref rebuild_candidates)) . "\n";
+  my $run_tx = sub { my ($tag, $candidates) = @_;
+    write_file("$dir/merges_$tag.txt", $cols . "merge_1\tA,B\tCLEAN\t3\t95\tREFP\t$candidates\n");
+    system("perl $bin/merge_split_genes.pl --genome_fa $dir/genome.fa --removed $dir/removed_$tag.gff $dir/merges_$tag.txt "
+         . "$dir/in.gff $dir/merged_$tag.gff > $dir/merge_$tag.log 2>&1") == 0 or die "merge ($tag) failed\n";
+    my $st = system("perl $bin/rebuild_with_miniprot.pl --merged_gff $dir/merged_$tag.gff --removed_gff $dir/removed_$tag.gff "
+         . "--merge_table $dir/merges_$tag.txt --ref_fa $dir/ref_tx.fa --genome_fa $dir/genome.fa --out $dir/rebuilt_$tag.gff "
+         . "--report $dir/mp_$tag.tsv --scratch $dir --flank 2000 --transcripts_fa $dir/tx.fa --transcript_orfs $dir/tx_orfs.tsv "
+         . "> $dir/rebuild_$tag.log 2>&1");
+    check($st == 0, "rebuild_with_miniprot.pl runs ($tag)", `tail -3 $dir/rebuild_$tag.log`);
+    my ($gene_line, @cds_segments, @exon_list, @utr_types);
+    open my $fh, '<', "$dir/rebuilt_$tag.gff" or return ('', [], [], []);
+    while (my $line = <$fh>) { chomp $line; my @f = split /\t/, $line; next unless @f >= 9 && $f[1] eq 'Mender';
+      $gene_line = $f[8] if $f[2] eq 'gene';
+      push @cds_segments, [@f[0, 3, 4, 7]] if $f[2] eq 'CDS';
+      push @exon_list, "$f[3]-$f[4]" if $f[2] eq 'exon';
+      push @utr_types, $f[2] if $f[2] =~ /UTR/ }
+    close $fh;
+    my $report = `tail -1 $dir/mp_$tag.tsv`;
+    return ($gene_line // '', [ sort by_start @cds_segments ], \@exon_list, \@utr_types, $report);
+  };
+  my $want_cds = join(' ', "$e0s-$e0e", "$e1s-$e1e", "$e2s-$e2e", "$e3s-$e3e");
+  my $want_exon_list = join(' ', ($e0s - 40) . "-$e0e", "$e1s-$e1e", "$e2s-$e2e", "$e3s-" . ($e3e + 50));
+  for my $case (['tx1', 'TX1.orf,REFP', 'TX1', 'T1: a transcript given 5\' to 3\''], ['tx2', 'TX2.orf,REFP', 'TX2', 'T2: the same transcript given reverse-complemented']) {
+    my ($tag, $candidates, $transcript, $label) = @$case;
+    my ($gene_line, $segments, $exon_list, $utr_types, $report) = $run_tx->($tag, $candidates);
+    my @got_cds;
+    for my $segment (@$segments) { push @got_cds, "$segment->[1]-$segment->[2]" }
+    check($gene_line =~ /miniprot_support=SUPPORTED;/ && $gene_line =~ /rebuild_evidence=own_transcript/ && $gene_line =~ /model_source=transcript/
+          && $gene_line =~ /miniprot_ref_rank=1;/,
+          "$label supports the merge: evidence own_transcript, model from the transcript", $gene_line);
+    check(join(' ', @got_cds) eq $want_cds && translate(cds_sequence(@$segments)) eq "$protein*",
+          "$label: the CDS is the gene's four exons and reads from M to the stop", join(' ', @got_cds) . " vs $want_cds");
+    check(join(' ', @$exon_list) eq $want_exon_list && $gene_line =~ /utr5=from_transcript:$transcript;utr3=from_transcript:$transcript/
+          && $gene_line =~ /start_codon=present;stop_codon=present/ && join(' ', sort @$utr_types) eq 'five_prime_UTR three_prime_UTR',
+          "$label: exons and UTRs are the transcript's (40 nt 5', 50 nt 3')", join(' ', @$exon_list) . " | $gene_line");
+  }
+  my ($gene_far, $segments_far, $exons_far, $utrs_far, $report_far) = $run_tx->('tx3', 'TX3.orf,REFP');
+  check($gene_far =~ /miniprot_support=SUPPORTED;/ && $gene_far =~ /miniprot_ref=REFP;/ && $gene_far =~ /miniprot_ref_rank=2;/
+        && $gene_far =~ /rebuild_evidence=protein/ && $gene_far =~ /model_source=miniprot/,
+        'T3: a transcript under 95% identity is not used; the protein reference rebuilds the gene (evidence protein)', $gene_far);
+  check($report_far =~ /\tTX3\.orf=[^\t]*identity_0\.\d+/ && $report_far =~ /\tprotein$/,
+        'T3: refs_failed records the transcript and its identity; evidence column = protein', $report_far);
+} else {
+  print "SKIP T1-T3: minimap2 not in PATH\n";
+}
+
 # ---- F1: a miniprot run that fails stops the rebuild; it is not reported as no_alignment
 {
   my $st = system("perl $bin/rebuild_with_miniprot.pl --merged_gff $dir/merged.gff --removed_gff $dir/removed.gff "

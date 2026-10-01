@@ -81,9 +81,10 @@ while (my $line = <$in>) {
 close $in;
 for my $tx (keys %tx_gene) {
     my $g = $gene_attrs{ $tx_gene{$tx} } or next;
-    my $rebuilt = ($g->{model_source} // "") eq "miniprot";
+    my $rebuilt = ($g->{model_source} // "") =~ /^(?:miniprot|transcript)$/ ? 1 : 0;
     my @parts = ("merge_id=" . ($g->{merge_id} // "."), "merged_from=" . ($g->{merged_from} // "."),
-                 "model=" . ($rebuilt ? "miniprot" : "placeholder"));
+                 "model=" . ($rebuilt ? $g->{model_source} : "placeholder"));
+    push @parts, "evidence=$g->{rebuild_evidence}" if $rebuilt && defined $g->{rebuild_evidence};
     push @parts, "rebuild_ref=$g->{miniprot_ref}" if $rebuilt && defined $g->{miniprot_ref};
     for my $key (qw(start_codon stop_codon utr5 utr3)) { push @parts, "$key=$g->{$key}" if defined $g->{$key} }
     $mender_desc{$tx} = join(" ", @parts);

@@ -115,6 +115,9 @@ my $min_identity   = 0.50;   # miniprot alignment identity a reference must reac
 my $min_piece_kept = 0.50;   # fraction of each source gene's CDS the model must keep
 my $min_in_frame   = 0.50;   # a neighbour with no DIAMOND hit is absorbed when this much of its CDS is read in frame
 my $min_inside     = 0.90;   # ... or when this much of its CDS lies inside the model's CDS, in any frame
+my ($transcripts_fa, $transcript_orfs);   # the species' own transcripts and their ORF table (prepare_transcripts.pl)
+my $minimap2_bin = "minimap2";
+my $min_transcript_identity = 0.95;       # an own transcript must align at this identity: below it, it is another locus's transcript
 my $diamond;                 # step 2's DIAMOND output: which references each gene hits (neighbour check)
 my $max_refs     = 10;   # = the candidates find_split_genes.pl writes; often several isoforms of one gene
 GetOptions(
@@ -137,12 +140,17 @@ GetOptions(
     "min_in_frame=f"   => \$min_in_frame,
     "min_inside=f"     => \$min_inside,
     "diamond=s"        => \$diamond,
+    "transcripts_fa=s"  => \$transcripts_fa,
+    "transcript_orfs=s" => \$transcript_orfs,
+    "minimap2_bin=s"    => \$minimap2_bin,
+    "min_transcript_identity=f" => \$min_transcript_identity,
 ) or die "Error in options\n";
 for my $required ([merged_gff => $merged_gff], [removed_gff => $removed_gff], [merge_table => $merge_table], [ref_fa => $ref_fa],
                   [genome_fa => $genome_fa], [out => $out_gff], [report => $report]) {
     die "--$required->[0] is required\n" unless defined $required->[1];
 }
 die "--max_refs must be at least 1\n" if $max_refs < 1;
+die "--transcripts_fa and --transcript_orfs go together\n" if defined $transcripts_fa xor defined $transcript_orfs;
 die "genome index $genome_fa.fai missing (samtools faidx $genome_fa)\n" unless -e "$genome_fa.fai";
 
 # sequence lengths, for clipping the flank
@@ -183,6 +191,60 @@ my %wanted;
 for my $refs (values %candidates) {
     for my $ref (@$refs) { $wanted{$ref} = 1 }
 }
+# own-transcript ORFs among the candidates: orf id -> { transcript, start, end, strand, aa }
+my %own_orf;
+if (defined $transcript_orfs) {
+    open my $ot, "<", $transcript_orfs or die "cant open $transcript_orfs: $!\n";
+    my $orf_header = <$ot>;
+    while (my $line = <$ot>) {
+        chomp $line;
+        my ($orf_id, $transcript, $start, $end, $strand, $aa) = split /\t/, $line;
+        next unless defined $aa && $wanted{$orf_id};
+        $own_orf{$orf_id} = { transcript => $transcript, start => $start, end => $end, strand => $strand, aa => $aa };
+    }
+    close $ot;
+}
+# the nucleotide sequences of those transcripts
+my %transcript_seq;
+if (%own_orf) {
+    my %wanted_transcript;
+    for my $orf (values %own_orf) { $wanted_transcript{ $orf->{transcript} } = 1 }
+    open my $tf, "<", $transcripts_fa or die "cant open $transcripts_fa: $!\n";
+    my $tid;
+    while (my $line = <$tf>) {
+        chomp $line;
+        if ($line =~ /^>(\S+)/) {
+            $tid = $wanted_transcript{$1} ? $1 : undef;
+            $transcript_seq{$tid} = "" if defined $tid;
+            next;
+        }
+        $transcript_seq{$tid} .= $line if defined $tid;
+    }
+    close $tf;
+}
+my %CODON;
+{
+    my @bases = qw(T C A G);
+    my $amino = "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
+    my $i = 0;
+    for my $first (@bases) { for my $second (@bases) { for my $third (@bases) {
+        $CODON{"$first$second$third"} = substr($amino, $i, 1);
+        $i++;
+    } } }
+}
+sub translate_dna {
+    my ($dna) = @_;
+    my $protein = "";
+    for (my $pos = 0; $pos + 3 <= length $dna; $pos += 3) { $protein .= $CODON{ substr($dna, $pos, 3) } // "X" }
+    return $protein;
+}
+sub revcomp_dna {
+    my ($dna) = @_;
+    my $reversed = reverse $dna;
+    $reversed =~ tr/ACGTacgt/TGCAtgca/;
+    return $reversed;
+}
+
 # descriptions as find_split_genes.pl reads them: gene_symbol: and description: fields
 my (%ref_seq, %ref_desc, $id);
 open my $rf, "<", $ref_fa or die "cant open $ref_fa: $!\n";
@@ -514,8 +576,19 @@ sub try_reference {
     for my $c (@cds) { push @gcds, [ $c->[3] + $shift, $c->[4] + $shift, $c->[6], $c->[7] ] }
     $try{gcds} = \@gcds;
 
+    $try{strand} = $mrna->[6];
+    $try{min_identity} = $min_identity;
+    $try{evidence} = "protein";
+    return judge(\%try, $g, $ref);
+}
+
+# Judge one candidate model (from a protein or from an own transcript): the checks that do
+# not depend on how it was aligned. Sets result and reason, and the neighbours to absorb.
+sub judge {
+    my ($try, $g, $ref) = @_;
     # the alignment must be on the merged gene's strand
-    my $wrong_strand = $mrna->[6] ne $g->{strand} ? 1 : 0;
+    my @gcds = @{ $try->{gcds} };
+    my $wrong_strand = $try->{strand} ne $g->{strand} ? 1 : 0;
 
     # every source gene must share coding sequence with the model: the model's CDS overlaps
     # a CDS segment of one of the source's transcripts (the source's span when its CDS is
@@ -537,7 +610,7 @@ sub try_reference {
         }
         $covered++ if $shares;
     }
-    $try{covered} = $covered;
+    $try->{covered} = $covered;
 
     # every source gene must keep most of its own CDS in the model
     my @cut_down;
@@ -597,28 +670,151 @@ sub try_reference {
             }
         }
     }
-    $try{absorb} = \@absorb;
+    $try->{absorb} = \@absorb;
 
     my @why;
-    push @why, sprintf("protein_cov_%.2f", $try{prot_cov}) if $try{prot_cov} < $min_prot_cov;
-    push @why, sprintf("identity_%.2f", $try{identity}) if defined $try{identity} && $try{identity} < $min_identity;
-    push @why, "frameshift" if $try{fs} > 0;
-    push @why, "inframe_stop" if $try{st} > 0;
+    push @why, sprintf("protein_cov_%.2f", $try->{prot_cov}) if $try->{prot_cov} < $min_prot_cov;
+    push @why, sprintf("identity_%.2f", $try->{identity}) if defined $try->{identity} && $try->{identity} < $try->{min_identity};
+    push @why, "frameshift" if $try->{fs} > 0;
+    push @why, "inframe_stop" if $try->{st} > 0;
     push @why, "opposite_strand" if $wrong_strand;
     push @why, "covers_${covered}_of_" . scalar(@sources) . "_sources" if $n_known == @sources && $covered < @sources;
     push @why, "source_spans_unknown" if $n_known < @sources;
-    push @why, @cut_down, @blocked;
-    @try{qw(result reason)} = @why ? ("NOT_SUPPORTED", join(",", @why)) : ("SUPPORTED", ".");
-    return \%try;
+    push @why, @{ $try->{extra_why} // [] }, @cut_down, @blocked;
+    @{$try}{qw(result reason)} = @why ? ("NOT_SUPPORTED", join(",", @why)) : ("SUPPORTED", ".");
+    return $try;
+}
+
+# Align one of the species' own transcripts (nucleotides, spliced, minimap2) to the region and
+# build the model from it: the transcript's exons, with its ORF as the CDS. The ORF must be
+# aligned over its whole length with no insertion or deletion, at >= --min_transcript_identity,
+# and the CDS it gives must read in the GENOME from ATG to stop with no stop in between.
+# Returns the same hash as try_reference, plus tx_exons and transcript.
+sub try_transcript {
+    my ($g, $ref, $region_fa, $r_start, $region, $region_seq) = @_;
+    my $orf = $own_orf{$ref};
+    my %try = (ref => $ref, prot_len => $orf->{aa}, fs => 0, st => 0, stop => 1, evidence => "own_transcript",
+               min_identity => $min_transcript_identity, transcript => $orf->{transcript});
+    my $dna = $transcript_seq{ $orf->{transcript} };
+    unless (defined $dna && $dna ne "") {
+        @try{qw(result reason)} = ("NOT_SUPPORTED", "transcript_not_in_fasta");
+        return \%try;
+    }
+    # the transcript with its ORF on the forward strand; the ORF as [from, to), stop codon included
+    my ($orf_from, $orf_to) = ($orf->{start} - 1, $orf->{end});
+    if ($orf->{strand} eq "-") {
+        ($orf_from, $orf_to) = (length($dna) - $orf->{end}, length($dna) - $orf->{start} + 1);
+        $dna = revcomp_dna($dna);
+    }
+    my $query_fa = "$scratch/mp_tx.$$.fa";
+    open my $qf, ">", $query_fa or die "cant write $query_fa: $!\n";
+    print $qf ">query\n$dna\n";
+    close $qf;
+    my $err_file = "$scratch/mp_err.$$.txt";
+    my @out = `$minimap2_bin -x splice -c --secondary=no -t $threads $region_fa $query_fa 2>$err_file`;
+    my $status = $?;
+    unlink $query_fa;
+    if ($status != 0) {
+        my $message = "";
+        if (open my $ef, "<", $err_file) { local $/; $message = <$ef> // ""; close $ef }
+        $message =~ s/\s+$//;
+        die "minimap2 failed on $orf->{transcript} vs $region (exit " . ($status >> 8) . ", signal " . ($status & 127) . ")"
+            . ($message ne "" ? ":\n$message" : "") . "\n";
+    }
+    unlink $err_file;
+
+    # the alignment with the most matching bases
+    my @best;
+    for my $line (@out) {
+        chomp $line;
+        my @f = split /\t/, $line;
+        next unless @f >= 12;
+        @best = @f if !@best || $f[9] > $best[9];
+    }
+    my ($cigar) = join("\t", @best) =~ /\tcg:Z:(\S+)/;
+    unless (@best && defined $cigar) {
+        @try{qw(result reason)} = ("NOT_SUPPORTED", "no_alignment");
+        return \%try;
+    }
+    my ($query_start, $query_end, $strand, $target_start, $matches, $block_length) = @best[2, 3, 4, 7, 9, 10];
+    $try{identity} = sprintf("%.4f", $block_length ? $matches / $block_length : 0);
+    $try{positive} = $try{identity};
+    $try{strand}   = $strand;
+
+    # walk the alignment: target blocks of the exons, and of the ORF's bases
+    my (@exon_blocks, @cds_blocks);   # [from, to) on the region, 0-based
+    my ($orf_aligned, $orf_indel) = (0, 0);
+    my $target = $target_start;
+    my $query  = $strand eq "+" ? $query_start : $query_end;   # on -, the query is read from its end downwards
+    my $exon_open;
+    while ($cigar =~ /(\d+)([MIDNSH=X])/g) {
+        my ($length, $op) = ($1, $2);
+        next if $op eq "S" || $op eq "H";
+        if ($op eq "M" || $op eq "=" || $op eq "X") {
+            my ($q_from, $q_to) = $strand eq "+" ? ($query, $query + $length) : ($query - $length, $query);
+            my $from = $q_from > $orf_from ? $q_from : $orf_from;
+            my $to   = $q_to   < $orf_to   ? $q_to   : $orf_to;
+            if ($to > $from) {
+                my ($t_from, $t_to) = $strand eq "+" ? ($target + ($from - $q_from), $target + ($to - $q_from))
+                                                     : ($target + ($q_to - $to),     $target + ($q_to - $from));
+                if (@cds_blocks && $cds_blocks[-1][1] == $t_from) { $cds_blocks[-1][1] = $t_to }
+                else { push @cds_blocks, [$t_from, $t_to] }
+                $orf_aligned += $to - $from;
+            }
+            $exon_open //= $target;
+            $target += $length;
+            $query = $strand eq "+" ? $query + $length : $query - $length;
+        } elsif ($op eq "I") {
+            my ($q_from, $q_to) = $strand eq "+" ? ($query, $query + $length) : ($query - $length, $query);
+            $orf_indel = 1 if $q_to > $orf_from && $q_from < $orf_to;
+            $query = $strand eq "+" ? $query + $length : $query - $length;
+        } elsif ($op eq "D") {
+            $orf_indel = 1 if $query > $orf_from && $query < $orf_to;
+            $exon_open //= $target;
+            $target += $length;
+        } elsif ($op eq "N") {
+            push @exon_blocks, [$exon_open, $target] if defined $exon_open;
+            $exon_open = undef;
+            $target += $length;
+        }
+    }
+    push @exon_blocks, [$exon_open, $target] if defined $exon_open;
+    $try{prot_cov} = $orf_aligned / ($orf_to - $orf_from);
+
+    # to genome coordinates (1-based, inclusive): [start, end, strand, phase]
+    my @gcds;
+    for my $block (@cds_blocks) { push @gcds, [ $r_start + $block->[0], $r_start + $block->[1] - 1, $strand, 0 ] }
+    $try{gcds} = \@gcds;
+    my @tx_exons;
+    for my $block (@exon_blocks) { push @tx_exons, [ $r_start + $block->[0], $r_start + $block->[1] - 1 ] }
+    $try{tx_exons} = \@tx_exons;
+    unless (@gcds) {
+        @try{qw(result reason)} = ("NOT_SUPPORTED", "orf_not_aligned");
+        return \%try;
+    }
+
+    my @extra;
+    push @extra, "orf_indel" if $orf_indel;
+    if (!$orf_indel && $orf_aligned == $orf_to - $orf_from) {
+        # the CDS as the genome has it, 5' to 3'
+        my $coding = "";
+        for my $block (@cds_blocks) { $coding .= substr($region_seq, $block->[0], $block->[1] - $block->[0]) }
+        $coding = revcomp_dna($coding) if $strand eq "-";
+        my $protein = translate_dna($coding);
+        my $clean = length($coding) % 3 == 0 && $protein =~ /^M[^*]*\*$/;
+        push @extra, "orf_broken_in_genome" unless $clean;
+    }
+    $try{extra_why} = \@extra;
+    return judge(\%try, $g, $ref);
 }
 
 open my $rep, ">", $report or die "cant write $report: $!\n";
 print $rep join("\t", qw(new_gene_id merge_id rebuild_ref region prot_len prot_cov identity positive frameshifts stops
-                         n_cds sources_covered result reason ref_rank refs_tried rebuild_ref_desc refs_failed absorbed)), "\n";
+                         n_cds sources_covered result reason ref_rank refs_tried rebuild_ref_desc refs_failed absorbed evidence)), "\n";
 
 my %new_block;   # gid -> [lines] for SUPPORTED genes (replacing the placeholder transcripts)
 my %gene_attr;   # gid -> attribute string to append
-my ($n_sup, $n_not, $n_sup_later, $n_utr5, $n_utr3, $n_iso_genes, $n_iso_dropped, $n_absorbed) = (0, 0, 0, 0, 0, 0, 0, 0);
+my ($n_sup, $n_not, $n_sup_later, $n_utr5, $n_utr3, $n_iso_genes, $n_iso_dropped, $n_absorbed, $n_from_transcript) = (0, 0, 0, 0, 0, 0, 0, 0, 0);
 mkdir $scratch unless -d $scratch;
 
 for my $item (@order) {
@@ -633,7 +829,7 @@ for my $item (@order) {
     unless (@refs) {
         my $listed = $candidates{ $g->{merge_id} // "" } // [];
         print $rep join("\t", $gid, $g->{merge_id} // ".", $listed->[0] // ".", (".") x 9,
-                        "NOT_SUPPORTED", "no_reference_protein", ".", 0, ".", ".", "."), "\n";
+                        "NOT_SUPPORTED", "no_reference_protein", ".", 0, ".", ".", ".", "."), "\n";
         $gene_attr{$gid} = ";miniprot_support=NOT_SUPPORTED:no_reference_protein";
         $n_not++;
         next;
@@ -643,12 +839,20 @@ for my $item (@order) {
     my $region  = "$g->{chr}:$r_start-$r_end";
     my $region_fa = "$scratch/mp_region.$$.fa";
     system("$samtools_bin faidx $genome_fa '$region' > $region_fa") == 0 or die "samtools faidx $region failed\n";
+    my $region_seq = "";   # the region's bases, for reading an own transcript's CDS in the genome
+    if (%own_orf) {
+        open my $region_in, "<", $region_fa or die "cant open $region_fa: $!\n";
+        my $region_header = <$region_in>;
+        while (my $line = <$region_in>) { chomp $line; $region_seq .= uc $line }
+        close $region_in;
+    }
 
     # candidates in rank order; the first SUPPORTED one is used, else the best-ranked is reported
     my ($chosen, $first, $rank, $tried) = (undef, undef, 0, 0);
     my @failed;   # "reference=reason" of every candidate tried that did not support the merge
     for my $i (0 .. $#refs) {
-        my $try = try_reference($g, $refs[$i], $region_fa, $r_start, $region);
+        my $try = $own_orf{ $refs[$i] } ? try_transcript($g, $refs[$i], $region_fa, $r_start, $region, $region_seq)
+                                        : try_reference($g, $refs[$i], $region_fa, $r_start, $region);
         $tried++;
         $first //= $try;
         if ($try->{result} eq "SUPPORTED") { ($chosen, $rank) = ($try, $i + 1); last }
@@ -669,7 +873,8 @@ for my $item (@order) {
     my @absorbed = $chosen ? @{ $chosen->{absorb} // [] } : ();
     shift @failed unless $chosen;   # NOT_SUPPORTED: the first candidate's reason is the row's own reason
     print $rep join("\t", @row, $result, $reason, $rank, $tried, $ref_desc{ $use->{ref} } // ".",
-                    (@failed ? join("|", @failed) : "."), (@absorbed ? join(",", @absorbed) : ".")), "\n";
+                    (@failed ? join("|", @failed) : "."), (@absorbed ? join(",", @absorbed) : "."),
+                    ($chosen ? $chosen->{evidence} : ".")), "\n";
 
     my $attrs = ";miniprot_support=$result" . ($reason ne "." ? ":$reason" : "")
               . ";miniprot_ref=$use->{ref};miniprot_ref_rank=$rank;miniprot_refs_tried=$tried";
@@ -794,6 +999,21 @@ for my $item (@order) {
             last;
         }
     }
+    # a model built from an own transcript has that transcript's exons: its UTRs are the
+    # parts of them outside the ORF
+    if ($use->{tx_exons}) {
+        @exons = transcription_order($strand, @{ $use->{tx_exons} });
+        my ($cds_low, $cds_high);
+        for my $c (@tx) {
+            $cds_low  = $c->[0] if !defined $cds_low  || $c->[0] < $cds_low;
+            $cds_high = $c->[1] if !defined $cds_high || $c->[1] > $cds_high;
+        }
+        my ($has_low, $has_high) = (0, 0);
+        for my $exon (@exons) { $has_low = 1 if $exon->[0] < $cds_low; $has_high = 1 if $exon->[1] > $cds_high }
+        my ($has5, $has3) = $strand eq "-" ? ($has_high, $has_low) : ($has_low, $has_high);
+        %utr_note = (5 => ($has5 ? "from_transcript:$use->{transcript}" : "none"),
+                     3 => ($has3 ? "from_transcript:$use->{transcript}" : "none"));
+    }
     $n_utr5++ if $utr_note{5} ne "none";
     $n_utr3++ if $utr_note{3} ne "none";
     # UTR features: the parts of exons outside the CDS span
@@ -807,6 +1027,9 @@ for my $item (@order) {
     }
 
     $attrs .= ";start_codon=$start_note;stop_codon=$end_note;utr5=$utr_note{5};utr3=$utr_note{3}";
+    $attrs .= ";rebuild_evidence=$use->{evidence}";
+    my $model_source = $use->{tx_exons} ? "transcript" : "miniprot";
+    $n_from_transcript++ if $use->{tx_exons};
 
     # isoforms: one rebuilt transcript replaces the placeholder's cross-product; record the
     # source transcripts it does not draw on
@@ -836,7 +1059,7 @@ for my $item (@order) {
     }
     my $tid = $old_tid // "$gid.t1";
     my @lines = (join("\t", $g->{chr}, "Mender", "mRNA", $m_start, $m_end, ".", $strand, ".",
-                      "ID=$tid;Parent=$gid;Name=$tid;merge_source=Mender;merge_id=$g->{merge_id};model_source=miniprot$attrs"));
+                      "ID=$tid;Parent=$gid;Name=$tid;merge_source=Mender;merge_id=$g->{merge_id};model_source=$model_source$attrs"));
     my $n = 0;
     for my $exon (@exons) {
         $n++;
@@ -853,7 +1076,7 @@ for my $item (@order) {
         $n_type{$type}++;
         push @lines, join("\t", $g->{chr}, "Mender", $type, $u_start, $u_end, ".", $strand, ".", "ID=$tid.$type.$n_type{$type};Parent=$tid");
     }
-    $new_block{$gid} = { lines => \@lines, start => $m_start, end => $m_end };
+    $new_block{$gid} = { lines => \@lines, start => $m_start, end => $m_end, model_source => $model_source };
 }
 close $rep;
 
@@ -876,7 +1099,7 @@ for my $item (@order) {
             $f[8] =~ s/(merged_from=[^;]+)/$1,$list/;
             $f[8] .= ";absorbed=$list";
         }
-        $f[8] .= ($gene_attr{$gid} // "") . ";model_source=miniprot";
+        $f[8] .= ($gene_attr{$gid} // "") . ";model_source=$nb->{model_source}";
     } else {
         $f[8] .= $gene_attr{$gid} // "";
     }
@@ -892,6 +1115,7 @@ if (%absorbed_by) {
     }
     close $removed_out;
 }
+printf STDERR "  rebuilt from an own transcript: %d\n", $n_from_transcript if %own_orf;
 printf STDERR "  neighbouring genes absorbed into a merge: %d\n", $n_absorbed if $n_absorbed;
 printf STDERR "miniprot rebuild: %d SUPPORTED (rebuilt; %d by a lower-ranked reference), %d NOT_SUPPORTED (placeholder kept)\n",
     $n_sup, $n_sup_later, $n_not;

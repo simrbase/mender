@@ -33,7 +33,16 @@ use Getopt::Long qw(GetOptions);
 ##                                  [--low_cov_thresh N] [--max_evalue E] \
 ##                                  [--frag_min_qcov N] [--ref_min_qcov N] [--end_tol N] \
 ##                                  [--overlap_min_frac F] [--overlap_min_qcov N] \
+##                                  [--own_refs own_orfs.tsv] \
 ##                                  diamond.out genes.gff subject.fa query.fa
+##
+##   --own_refs FILE       the ORF table of prepare_transcripts.pl: the reference proteins
+##                         that are ORFs of the species' OWN transcripts. Among references
+##                         hitting the same number of chain genes they rank first in
+##                         rebuild_candidates (the rebuild aligns the transcript itself), and
+##                         at most half of the candidates written are own ORFs while other
+##                         references remain, so a protein of another species is still tried
+##                         when no own transcript holds
 ##
 ##   --frag_min_qcov N     a fragment hit must align over >= N% of the piece itself
 ##                         (default 30; 0 = off). 60 was the old default: it also drops
@@ -187,8 +196,11 @@ use Getopt::Long qw(GetOptions);
 ##           Positive value  = gap between alignments (they don't quite meet)
 ##           Zero            = alignments meet perfectly end to end
 ##           Negative value  = alignments overlap slightly
-##           We allow abs(tiling_gap) <= wiggle (default 15aa) to account for
-##           alignment fuzziness at the ends of HSPs.
+##           We allow abs(tiling_gap) <= wiggle (default 50 aa; 15 before 2026-10-01).
+##           A real split often misses an exon at the break, so the pieces' alignments
+##           do not meet: at 15 aa those were missed (Congeria: 315 merges passing at
+##           15, 540 at 50). A looser gap brings in more unrelated neighbours; the
+##           miniprot rebuild, not this test, decides whether a candidate is one gene.
 ##
 ##   Diagram:
 ##
@@ -566,7 +578,7 @@ use Getopt::Long qw(GetOptions);
 my $no_asym_trim       = 0;
 my $large_span_warn    = 500000;   # bp: flag LARGE_SPAN above this
 my $large_span_extreme = 2000000;  # bp: flag LARGE_SPAN_EXTREME above this
-my $wiggle         = 15;  # aa wiggle room for tiling junction
+my $wiggle         = 50;  # aa wiggle room for tiling junction
 my $max_dist       =  4;  # max genomic rank distance between gene pair
 my $asym_threshold =  6;  # min hits on strong side to trigger trim/split
 my $low_cov_thresh = 60;  # tiling_cov_pct below this gets LOW_COV flag
@@ -576,6 +588,7 @@ my $ref_min_qcov   = 60;  # rebuild_candidates: references all chain genes align
 my $end_tol        = 30;  # aa a fragment may extend past its alignment at the junction side
 my $overlap_min_frac = 0.5;  # PIECES_OVERLAP: overlap >= this fraction of the shorter alignment
 my $overlap_min_qcov = 60;   # PIECES_OVERLAP: each piece aligns over >= this % of ITSELF there
+my $own_refs_file;           # ORF table of the species' own transcripts (prepare_transcripts.pl)
 
 GetOptions(
     "no_asym_trim"         => \$no_asym_trim,
@@ -591,13 +604,26 @@ GetOptions(
     "end_tol=i"            => \$end_tol,
     "overlap_min_frac=f"   => \$overlap_min_frac,
     "overlap_min_qcov=f"   => \$overlap_min_qcov,
+    "own_refs=s"           => \$own_refs_file,
 ) or die usage_text();
+
+# reference proteins that are ORFs of the species' own transcripts (prepare_transcripts.pl)
+my %own_ref;
+if (defined $own_refs_file) {
+    open my $own_fh, "<", $own_refs_file or die "cant open --own_refs $own_refs_file: $!\n";
+    my $own_header = <$own_fh>;
+    while (my $line = <$own_fh>) {
+        my ($orf_id) = split /\t/, $line;
+        $own_ref{$orf_id} = 1 if defined $orf_id && $orf_id ne "";
+    }
+    close $own_fh;
+}
 
 sub usage_text {
     return "usage: $0 [--no_asym_trim] [--large_span_warn N] [--large_span_extreme N] " .
            "[--max_dist N] [--wiggle N] [--asym_threshold N] [--low_cov_thresh N] " .
            "[--max_evalue E] [--frag_min_qcov N] [--ref_min_qcov N] [--end_tol N] " .
-           "[--overlap_min_frac F] [--overlap_min_qcov N] blast gff subject_fa query_fa\n";
+           "[--overlap_min_frac F] [--overlap_min_qcov N] [--own_refs own_orfs.tsv] blast gff subject_fa query_fa\n";
 }
 my $usage_str = usage_text();
 my $blast      = shift or die $usage_str;
@@ -1274,6 +1300,9 @@ sub refine_chain {
 # (rebuild_candidates) is what rebuild_with_miniprot.pl tries, in order, to
 # rebuild the merged gene.
 #   1. most chain genes hit (the evidence that joins them)
+#   1a. an ORF of the species' own transcripts (--own_refs) before a protein of another
+#      species: the transcript itself is aligned, and gives the model its own start,
+#      stop and UTRs
 #   1b. every one of those genes aligns over >= ref_min_qcov of ITSELF (a
 #      reference that shares only a domain with a piece ranks after the ones the
 #      pieces align to as a whole; matters when frag_min_qcov is lower)
@@ -1303,6 +1332,7 @@ sub identity_weighted_cov {
 sub by_reference_rank($$) {
     my ($left, $right) = @_;
     return $right->{n} <=> $left->{n}
+        || $right->{own} <=> $left->{own}
         || $right->{whole} <=> $left->{whole}
         || $right->{id_cov} <=> $left->{id_cov}
         || $right->{has_desc} <=> $left->{has_desc}
@@ -1334,6 +1364,7 @@ sub rank_chain_references {
             $whole = 0 if defined $qcov && $qcov ne "" && $qcov < $ref_min_qcov;
         }
         push @ranked, { hit => $hit, n => scalar @with_hit, has_desc => $has_desc, whole => $whole,
+                        own => ($own_ref{$hit} ? 1 : 0),
                         id_cov => identity_weighted_cov($hit, @with_hit) };
     }
     @ranked = sort by_reference_rank @ranked;
@@ -1547,9 +1578,21 @@ for my $chain (sort by_chain_position @chains) {
 
         # rank the reference proteins for this piece: the rebuild candidates
         my @ranked_refs = rank_chain_references(\@ordered);
-        my $last_ref = $#ranked_refs < $max_ref_candidates - 1 ? $#ranked_refs : $max_ref_candidates - 1;
+        # at most $max_ref_candidates, in rank order; own-transcript ORFs take at most half of
+        # them while references of other species remain
         my @ranked_ids;
-        for my $ranked (@ranked_refs[0 .. $last_ref]) { push @ranked_ids, $ranked->{hit} }
+        {
+            my ($n_own_total, $n_other_total) = (0, 0);
+            for my $ranked (@ranked_refs) { if ($ranked->{own}) { $n_own_total++ } else { $n_other_total++ } }
+            my $half = int($max_ref_candidates / 2);
+            my $own_limit = $n_other_total >= $max_ref_candidates - $half ? $half : $max_ref_candidates - $n_other_total;
+            my $n_own = 0;
+            for my $ranked (@ranked_refs) {
+                last if @ranked_ids >= $max_ref_candidates;
+                if ($ranked->{own}) { next if $n_own >= $own_limit; $n_own++ }
+                push @ranked_ids, $ranked->{hit};
+            }
+        }
 
         # the best pair within this piece: its tiling reference, coverage and gap
         my %in_piece;

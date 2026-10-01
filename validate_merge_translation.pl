@@ -52,7 +52,7 @@ use warnings;
 ##   --diamond_bin PATH   Path to diamond (default: diamond in PATH)
 ##
 ## Outputs:
-##   <out>/report.tsv               Per-merge validation results (TSV, 18 columns); rebuild_ref
+##   <out>/report.tsv               Per-merge validation results (TSV, 19 columns); rebuild_ref
 ##                                  = the reference the miniprot rebuild used (miniprot_ref),
 ##                                  best_ref_hit = the best DIAMOND hit of the merged protein
 ##   <out>/pass.gff3                Merged genes that PASS all checks
@@ -252,6 +252,7 @@ my @gff_header_lines;    # ##pragma and comment lines before first gene block
                     frame_break  => $attrs{frame_break} // "",   # merge_split_genes.pl: junctions out of frame
                     miniprot     => $attrs{miniprot_support} // "",   # rebuild_with_miniprot.pl: SUPPORTED | NOT_SUPPORTED:<reason>
                     rebuild_ref  => $attrs{miniprot_ref} // ".",      # rebuild_with_miniprot.pl: reference the model was built from
+                    evidence     => $attrs{rebuild_evidence} // ".",  # own_transcript | protein (rebuilt models)
                 };
             }
         } elsif (defined $cur_gene_id) {
@@ -619,6 +620,7 @@ print $rep join("\t",
     "n_ref_hits",
     "miniprot",
     "rebuild_ref",
+    "evidence",
     "translation_flag",
     "source_flags",
     "fail_reasons",
@@ -647,6 +649,7 @@ for my $gid (sort keys %merge_info) {
         $cov->{n_ref_hits},
         ($info->{miniprot} ne "" ? $info->{miniprot} : "not_run"),
         $info->{rebuild_ref},
+        $info->{evidence},
         $res->{translation_flag},
         $src_flag,
         $fail_str,

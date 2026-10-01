@@ -85,6 +85,26 @@ proteome_fa = protein.aa.fa
 ##
 subject_fa = anolis_proteome.fa
 
+## transcripts_fa: the species' OWN transcripts as NUCLEOTIDE FASTA (a Trinity assembly, IsoSeq
+## transcripts, or both in one file). Optional. Keep them out of subject_fa: given here, Mender
+## knows they are the species' own and uses them as evidence of their own kind.
+##   - Step 1 takes their complete ORFs (start to stop, >= transcript_min_orf_aa) and adds the
+##     proteins to the reference set, so detection sees them.
+##   - Step 6 tries them first. The TRANSCRIPT is aligned to the merged locus as nucleotides
+##     (minimap2, spliced). It must match at >= min_transcript_identity ([miniprot], 0.95):
+##     the species' own transcript matches its own genome; one that matches at 80% belongs to
+##     another locus. Its ORF must lie in the genome with no insertion or deletion and read
+##     from ATG to stop. The model then has the transcript's exons, start, stop and UTRs.
+##   - A merge rebuilt this way is recorded as evidence = own_transcript; one rebuilt on a
+##     protein of subject_fa as evidence = protein (miniprot.tsv, report.tsv, the GFF).
+## transdecoder_pep: TransDecoder's .pep for the same transcripts (ORFs of "type:complete" are
+##   used, with the coordinates in their headers). Blank: the longest complete ORF of each
+##   transcript, either strand.
+## Needs minimap2 (paths: minimap2_bin).
+transcripts_fa =
+transdecoder_pep =
+transcript_min_orf_aa = 100
+
 ## IsoSeq GFF file (mRNA features from long-read transcriptome).
 ## Used in step 3 (bedtools) and step 5 (IsoSeq validation).
 ## Leave blank to skip IsoSeq steps — pipeline will use protein evidence only.
@@ -333,8 +353,12 @@ max_dist = 4
 ## Increase for distant reference proteomes where alignment ends are less sharp;
 ## decrease if you are seeing spurious pairs where the two alignments don't
 ## cleanly partition the reference.
-## Default: 15
-wiggle = 15
+## A real split often misses an exon at the break, so the two alignments do not meet. At 15
+## (the default before 2026-10-01) those were not detected: Congeria 315 merges passing at
+## 15, 540 at 50. A looser gap proposes more unrelated neighbours; the rebuild (step 6)
+## decides whether a candidate is one gene.
+## Default: 50
+wiggle = 50
 
 ## asym_threshold: minimum tiling-hit count on the strong side of a chain
 ## junction needed to trigger asymmetric trimming of a weak terminal gene.
@@ -478,6 +502,10 @@ min_in_frame = 0.50
 ## on top of a coding exon of the gene).
 min_inside = 0.90
 
+## min_transcript_identity: an own transcript (transcripts_fa) must align to the merged locus
+## at this identity or more to be used.
+min_transcript_identity = 0.95
+
 ## max_refs: how many of the ranked reference candidates to try. Every candidate tiles
 ## the fragments, and SUPPORTED still needs one alignment over every fragment, so trying
 ## more does not let a false merge through (Congeria negative control). The candidates are
@@ -504,4 +532,5 @@ agat_bin       =
 gffread_bin    =
 miniprot_bin   =
 samtools_bin   =
+minimap2_bin   =
 perl_bin       =

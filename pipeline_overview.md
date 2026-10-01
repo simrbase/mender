@@ -429,7 +429,7 @@ protein length. This is a span measure, not the sum of individual
 coverages — a 5 aa gap between the two alignments is included in the span
 and slightly inflates the percentage, but for typical gaps this is
 negligible. The fragments must tile the reference within a configurable
-`wiggle` tolerance (default ±15 aa, measured in reference protein
+`wiggle` tolerance (default ±50 aa; the examples below use 15, the default before 2026-10-01; measured in reference protein
 coordinates; set via `wiggle` in config). A positive tiling gap means the
 alignments don't quite meet; a negative gap means they overlap slightly;
 both are acceptable within tolerance. The maximum number of gene positions

@@ -236,8 +236,8 @@ excluded from split gene analysis.
 For each pair of adjacent genes, Mender checks whether their diamond
 alignments tile end-to-end on a shared reference protein. The key requirement
 is that the two alignments cover *different, non-overlapping* parts of the
-reference, and that they meet in the middle with a gap of no more than **±15
-amino acids** (the *tiling gap*, or *wiggle*). This tolerance accounts for
+reference, and that they meet in the middle with a gap of no more than **±50
+amino acids** (the *tiling gap*, or *wiggle*; 15 before 2026-10-01). This tolerance accounts for
 natural fuzziness at the ends of HSPs and is configurable when running
 `find_split_genes.pl` manually.
 
@@ -596,7 +596,7 @@ Columns 1–19 are identical to `merge_candidates.txt`. Three columns are added:
 22:isoseq_flag            FULL_SPAN | PARTIAL_SPAN | NO_SPANNERS
 ```
 
-### `report.tsv` (18 columns, step 8 output)
+### `report.tsv` (19 columns, step 8 output)
 ```
 1:merge_id              merge group identifier (from merge table)
 2:new_gene_id           Mender gene ID in the merged GFF
@@ -612,10 +612,11 @@ Columns 1–19 are identical to `merge_candidates.txt`. Three columns are added:
 12:n_ref_hits           number of distinct reference hits found
 13:miniprot             SUPPORTED | NOT_SUPPORTED:<reason> | not_run (step 6 rebuild)
 14:rebuild_ref          reference the step 6 rebuild used (best-ranked candidate if NOT_SUPPORTED)
-15:translation_flag     OK | FRAMESHIFT_DETECTED
-16:source_flags         flag column from the merge table (step 4/5)
-17:fail_reasons         pipe-sep reasons for FAIL, or "."
-18:overall_result       PASS | FAIL | REVIEW
+15:evidence             own_transcript | protein: what the rebuilt model was built from ("." if not rebuilt)
+16:translation_flag     OK | FRAMESHIFT_DETECTED
+17:source_flags         flag column from the merge table (step 4/5)
+18:fail_reasons         pipe-sep reasons for FAIL, or "."
+19:overall_result       PASS | FAIL | REVIEW
 ```
 
 ---
@@ -713,6 +714,33 @@ input GFF, so new IDs never collide with existing ones.
 
 ---
 
+## The species' own transcripts as a separate input (`transcripts_fa`)
+
+Give the species' own transcripts (a Trinity assembly, IsoSeq transcripts) as nucleotide
+FASTA in `transcripts_fa`, with TransDecoder's `.pep` in `transdecoder_pep` when you have it.
+Leave them out of `subject_fa`, which holds the proteins of other species.
+
+- **Step 1** (`prepare_transcripts.pl`) takes the complete ORFs of the transcripts and adds
+  their proteins to the reference set (`subject_plus_own.fa` in the workdir), so detection
+  works as before. Identical ORFs are written once.
+- **Step 4** ranks own-transcript ORFs before other references hitting the same number of
+  pieces; at most half of the candidates are own ORFs while other references remain.
+- **Step 6** aligns the transcript itself to the merged locus (minimap2, spliced, nucleotides).
+  It is used when it matches at `min_transcript_identity` (0.95) or more, its ORF lies in the
+  genome with no insertion or deletion, and the CDS reads in the genome from ATG to stop with
+  no stop in between. The model takes the transcript's exons: its own start, stop and UTRs.
+  The other rules are those of every rebuild (every piece shares CDS with the model and keeps
+  half of its own, neighbours absorbed or the reference fails). When no own transcript holds,
+  the proteins of `subject_fa` are tried with miniprot.
+- **Evidence.** `miniprot.tsv` and `report.tsv` have an `evidence` column, and the gene a
+  `rebuild_evidence` attribute: `own_transcript` or `protein`. `refs_failed` in
+  `miniprot.tsv` lists every reference tried before and why it failed.
+
+IsoSeq can be used both ways at once: its transcripts (or their ORFs) in `transcripts_fa`,
+and its genome alignments in `isoseq_gff` for the spanning-read check of steps 3 and 5. The
+two are independent: an assembled transcript can be chimeric, a read aligned to the genome
+cannot.
+
 ## Transcript evidence from your own RNA-seq (optional)
 
 A reference proteome from another species misses genes that are not conserved and loses
@@ -720,12 +748,12 @@ sensitivity with evolutionary distance. Your organism's own transcripts have nei
 problem: a complete open reading frame from a correctly assembled transcript covers the
 whole gene, so it tiles every fragment the annotation split it into, at ~100% identity.
 
-The simplest use needs no special step: give the transcriptome's complete ORFs (for
-example TransDecoder `type:complete` proteins from a Trinity assembly) as `subject_fa`,
-alone or concatenated with a reference proteome. Candidates are then found by the same
-tiling test. Because the evidence is an open reading frame that continues across the
-junction, a transcript that merely overlaps two genes (a read-through or chimeric
-assembly) does not create a candidate.
+Give them in `transcripts_fa` (see the section above): Mender takes their complete ORFs for
+detection and aligns the transcripts themselves for the rebuild. Because the evidence is an
+open reading frame that continues across the junction, a transcript that merely overlaps two
+genes (a read-through or chimeric assembly) does not create a candidate. (Before 2026-10-01
+the ORFs' proteins were put into `subject_fa`; that still works, but Mender then treats them
+as proteins of another species: no 95% identity rule, no transcript exons or UTRs.)
 
 **Use a transcriptome at least as complete as the gene models.** Run BUSCO on the
 transcriptome's proteins and on the gene models' proteins with the same lineage. A
