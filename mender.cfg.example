@@ -459,6 +459,20 @@ flank = 5000
 ## Default: 0.80.
 min_prot_cov = 0.80
 
+## min_identity: minimum identity of the miniprot alignment (0-1). Under it the reference is
+## a distant relative or a paralog's transcript; the exons it places are not evidence.
+min_identity = 0.50
+
+## min_piece_kept: every source gene must keep at least this fraction of its own CDS in the
+## rebuilt model. A piece that aligns over a third of itself would be cut down to that third.
+min_piece_kept = 0.50
+
+## min_in_frame: a same-strand gene next to the merge that the model runs into is absorbed
+## when it hits the model's reference in DIAMOND, or when it has no DIAMOND hit at all and
+## the model reads at least this fraction of its CDS in the same reading frame. Any other
+## overlapped gene makes the merge NOT_SUPPORTED with that reference.
+min_in_frame = 0.50
+
 ## max_refs: how many of the ranked reference candidates to try. Every candidate tiles
 ## the fragments, and SUPPORTED still needs one alignment over every fragment, so trying
 ## more does not let a false merge through (Congeria negative control). The candidates are

@@ -33,6 +33,14 @@ use Getopt::Long;
 ##                   no in-frame stop (st:i:0), on the merged gene's strand, and its CDS
 ##                   overlaps the CDS of every source gene (any of its transcripts; the
 ##                   gene's span when its CDS is unknown)
+##                   the alignment identity is >= --min_identity (default 0.50: under it
+##                   the reference is a distant relative or a paralog's transcript, and
+##                   the exons it places are not evidence);
+##                   every source gene keeps >= --min_piece_kept (default 0.50) of its CDS
+##                   in the model (a piece that aligns over a third of itself is cut down
+##                   to that third: a complete gene trimmed to join its neighbour);
+##                   and the model does not run into a gene outside the merge, unless that
+##                   gene is one more piece of the same gene (see Neighbours below)
 ##     NOT_SUPPORTED otherwise (the reason is recorded)
 ##   SUPPORTED:     the gene's transcripts are replaced by the miniprot model: one
 ##                  mRNA, phases from miniprot; gene span = model. miniprot gives the CDS
@@ -44,6 +52,20 @@ use Getopt::Long;
 ## references hitting two or more of them), and SUPPORTED always needs one
 ## alignment covering every source gene, so trying several does not let an
 ## unrelated protein through.
+## Neighbours: the region is the merged gene +/- the flank, so the reference can align into
+## a same-strand gene next to the merge. Detection misses a piece whose alignment on the
+## reference is more than the tiling gap away from the others; miniprot finds the exon in
+## between and reaches it. Such a gene is ABSORBED into the merge when
+##   - it has a DIAMOND hit (step 2, --diamond) to the reference the model is built from, or
+##   - it has no DIAMOND hit at all and the model reads >= --min_in_frame (0.50) of its CDS
+##     in the same reading frame (a small model sitting on an exon of the gene).
+## Any other overlapped gene is a gene of its own: overlaps_other_gene:<id>, NOT_SUPPORTED
+## with this reference (the next candidate is tried). A gene of another merge, or one
+## already absorbed by another merge, also blocks (overlaps_merged_gene, overlaps_absorbed_gene).
+## Without --diamond every overlapped gene blocks. An absorbed gene is added to merged_from
+## (and absorbed=), left out of --out and appended to --removed_gff, so a merge that later
+## fails gives it back with the other source genes. It counts as an end piece for the
+## start / stop codon and the UTRs.
 ## UTRs: a protein has none, so a rebuilt model is CDS-only unless its ends are the source
 ## genes' ends. When the rebuilt start codon is at the same genome position as the 5' source
 ## gene's CDS start, that gene's 5' UTR (its exons upstream of the start, and the untranslated
@@ -65,7 +87,9 @@ use Getopt::Long;
 ## miniprot_prot_cov, miniprot_identity, miniprot_positive.
 ## Report (--report, one row per merged gene): rebuild_ref is the reference the model
 ## was rebuilt from (SUPPORTED), or the best-ranked candidate whose alignment is
-## reported (NOT_SUPPORTED); rebuild_ref_desc is its description from --ref_fa.
+## reported (NOT_SUPPORTED); rebuild_ref_desc is its description from --ref_fa; refs_failed
+## lists the candidates tried before it and why each failed (ref=reason|ref=reason);
+## absorbed lists the neighbouring genes taken into the merge.
 ## A miniprot or samtools run that fails (non-zero exit) stops the script: a crash is not
 ## reported as no_alignment.
 ##
@@ -74,7 +98,8 @@ use Getopt::Long;
 ##        --merge_table merge_candidates.txt \
 ##        --ref_fa ref.fa --genome_fa genome.fa --out merges.miniprot.gff --report miniprot.tsv
 ##        [--flank 5000] [--min_prot_cov 0.80] [--miniprot_bin miniprot] [--samtools_bin samtools]
-##        [--threads 1] [--scratch DIR] [--max_refs 10]
+##        [--threads 1] [--scratch DIR] [--max_refs 10] [--min_identity 0.50]
+##        [--min_piece_kept 0.50] [--diamond diamond.out] [--min_in_frame 0.50]
 
 my ($merged_gff, $merge_table, $ref_fa, $genome_fa, $out_gff, $report, $removed_gff);
 my $flank        = 5000;
@@ -83,6 +108,10 @@ my $miniprot_bin = "miniprot";
 my $samtools_bin = "samtools";
 my $threads      = 1;
 my $scratch      = ".";
+my $min_identity   = 0.50;   # miniprot alignment identity a reference must reach
+my $min_piece_kept = 0.50;   # fraction of each source gene's CDS the model must keep
+my $min_in_frame   = 0.50;   # a neighbour with no DIAMOND hit is absorbed when this much of its CDS is read in frame
+my $diamond;                 # step 2's DIAMOND output: which references each gene hits (neighbour check)
 my $max_refs     = 10;   # = the candidates find_split_genes.pl writes; often several isoforms of one gene
 GetOptions(
     "merged_gff=s"   => \$merged_gff,
@@ -99,6 +128,10 @@ GetOptions(
     "threads=i"      => \$threads,
     "scratch=s"      => \$scratch,
     "max_refs=i"     => \$max_refs,
+    "min_identity=f"   => \$min_identity,
+    "min_piece_kept=f" => \$min_piece_kept,
+    "min_in_frame=f"   => \$min_in_frame,
+    "diamond=s"        => \$diamond,
 ) or die "Error in options\n";
 for my $required ([merged_gff => $merged_gff], [removed_gff => $removed_gff], [merge_table => $merge_table], [ref_fa => $ref_fa],
                   [genome_fa => $genome_fa], [out => $out_gff], [report => $report]) {
@@ -167,7 +200,9 @@ close $rf;
 
 # read the merged GFF: Mender gene blocks (gene line, then its mRNA and children) and everything else
 my (@order, %block, %gene_info);
-my $current;
+# genes outside the merges (for the neighbour check): span, strand, transcripts with CDS and exons
+my (%other_info, %other_tx_gene, %other_tx_cds, %other_tx_exons, %other_lines);
+my ($current, $other_gene);
 open my $in, "<", $merged_gff or die "cant open $merged_gff: $!\n";
 while (my $line = <$in>) {
     chomp $line;
@@ -181,14 +216,29 @@ while (my $line = <$in>) {
             $gene_info{$gid} = { line => $line, chr => $f[0], start => $f[3], end => $f[4], strand => $f[6],
                                  merge_id => $mid, sources => [ split /,/, $from // "" ] };
             push @order, ["mender", $gid];
+            $other_gene = undef;
             next;
         }
         $current = undef;
+        $other_gene = $gid;
+        $other_info{$gid} = { chr => $f[0], start => $f[3], end => $f[4], strand => $f[6] } if defined $gid;
     } elsif (@f >= 9 && defined $current) {
         push @{ $block{$current} }, $line;
         next;
     } elsif ($line =~ /^#/ || @f < 9) {
         $current = undef if $line !~ /^#/;
+        $other_gene = undef if $line !~ /^#/;
+    } elsif (defined $other_gene) {
+        my ($fid)    = $f[8] =~ /ID=([^;]+)/;
+        my ($parent) = $f[8] =~ /Parent=([^;]+)/;
+        if ($f[2] eq "mRNA" && defined $fid)        { $other_tx_gene{$fid} = $other_gene }
+        elsif ($f[2] eq "CDS" && defined $parent)   { push @{ $other_tx_cds{$parent} }, [$f[3], $f[4], ($f[7] =~ /^[012]$/ ? $f[7] : 0)] }
+        elsif ($f[2] eq "exon" && defined $parent)  { push @{ $other_tx_exons{$parent} }, [$f[3], $f[4]] }
+    }
+    if (@f >= 9 && defined $other_gene) {
+        push @{ $other_lines{$other_gene} }, $line;
+        push @order, ["line", $line, $other_gene];
+        next;
     }
     push @order, ["line", $line];
 }
@@ -231,6 +281,98 @@ for my $tx (sort keys %tx_cds) {
     push @{ $source_txs{$gene} }, { len => $len, cds => $tx_cds{$tx}, exons => $tx_exons{$tx} // [], tx => $tx };
 }
 for my $gene (keys %source_txs) { @{ $source_txs{$gene} } = sort by_cds_length_desc @{ $source_txs{$gene} } }
+
+# ---- the genes around the merges: their transcripts, the references they hit ----
+my %other_txs;   # gene -> [its transcripts' ids]
+for my $tx (sort keys %other_tx_gene) { push @{ $other_txs{ $other_tx_gene{$tx} } }, $tx }
+my %others_on;   # "chr:strand" -> [genes outside the merges]
+for my $gene (sort keys %other_info) { push @{ $others_on{"$other_info{$gene}{chr}:$other_info{$gene}{strand}"} }, $gene }
+my %menders_on;  # "chr:strand" -> [merged genes]
+for my $gid (sort keys %gene_info) { push @{ $menders_on{"$gene_info{$gid}{chr}:$gene_info{$gid}{strand}"} }, $gid }
+# the CDS segments of a merged gene's placeholder transcripts
+sub placeholder_cds {
+    my ($gid) = @_;
+    my @segments;
+    for my $line (@{ $block{$gid} // [] }) {
+        my @f = split /\t/, $line;
+        push @segments, [$f[3], $f[4]] if $f[2] eq "CDS";
+    }
+    return @segments;
+}
+# gene -> { reference => 1 } from step 2's DIAMOND output (queries are transcript / protein ids)
+my %gene_refs;
+if (defined $diamond) {
+    open my $dm, "<", $diamond or die "cant open $diamond: $!\n";
+    while (my $line = <$dm>) {
+        my ($query, $subject) = split /\t/, $line;
+        next unless defined $subject;
+        my $gene = $other_tx_gene{$query} // (exists $other_info{$query} ? $query : undef);
+        $gene_refs{$gene}{$subject} = 1 if defined $gene;
+    }
+    close $dm;
+}
+my %absorbed_by;   # gene outside the merges -> the merged gene that took it in
+
+# do two segment lists share a base?
+sub segments_overlap {
+    my ($segments, $others) = @_;
+    for my $segment (@$segments) {
+        for my $other (@$others) {
+            return 1 if $segment->[0] <= $other->[1] && $other->[0] <= $segment->[1];
+        }
+    }
+    return 0;
+}
+# bases shared by two segment lists (each list without overlaps of its own)
+sub shared_bases {
+    my ($segments, $others) = @_;
+    my $shared = 0;
+    for my $segment (@$segments) {
+        for my $other (@$others) {
+            my $from = $segment->[0] > $other->[0] ? $segment->[0] : $other->[0];
+            my $to   = $segment->[1] < $other->[1] ? $segment->[1] : $other->[1];
+            $shared += $to - $from + 1 if $to >= $from;
+        }
+    }
+    return $shared;
+}
+# genome position -> codon position (0, 1, 2) of every CDS base; $first_phase bases at the
+# 5' end belong to a codon that started before the CDS
+sub codon_positions {
+    my ($segments, $strand, $first_phase) = @_;
+    my %codon_position;
+    my $n = -($first_phase // 0);
+    for my $segment (transcription_order($strand, @$segments)) {
+        my @bases = $segment->[0] .. $segment->[1];
+        @bases = reverse @bases if $strand eq "-";
+        for my $base (@bases) { $codon_position{$base} = $n % 3; $n++ }
+    }
+    return \%codon_position;
+}
+# fraction of a transcript's CDS bases that the model reads in the same reading frame
+sub in_frame_fraction {
+    my ($model_positions, $other_segments, $strand) = @_;
+    my @ordered = transcription_order($strand, @$other_segments);
+    return 0 unless @ordered;
+    my $other_positions = codon_positions(\@ordered, $strand, $ordered[0][2]);
+    my ($same, $total) = (0, 0);
+    for my $base (keys %$other_positions) {
+        $total++;
+        $same++ if defined $model_positions->{$base} && $model_positions->{$base} == $other_positions->{$base};
+    }
+    return $total ? $same / $total : 0;
+}
+sub cds_length { my $length = 0; for my $segment (@_) { $length += $segment->[1] - $segment->[0] + 1 } return $length }
+# a gene's transcript with the longest CDS, among the genes outside the merges
+sub longest_other_tx {
+    my ($gene) = @_;
+    my ($best, $best_length);
+    for my $tx (@{ $other_txs{$gene} // [] }) {
+        my $length = cds_length(@{ $other_tx_cds{$tx} // [] });
+        ($best, $best_length) = ($tx, $length) if !defined $best || $length > $best_length;
+    }
+    return $best;
+}
 
 # segment comparators for sort ([start, end, ...]); sort passes the two elements in @_
 sub by_start_ascending($$) { my ($left, $right) = @_; return $left->[0] <=> $right->[0] }
@@ -392,30 +534,90 @@ sub try_reference {
     }
     $try{covered} = $covered;
 
+    # every source gene must keep most of its own CDS in the model
+    my @cut_down;
+    for my $sg (@sources) {
+        my $longest = $source_txs{$sg} ? $source_txs{$sg}[0] : undef;
+        next unless $longest && $longest->{len} > 0;
+        my $kept = shared_bases($longest->{cds}, \@gcds) / $longest->{len};
+        push @cut_down, sprintf("keeps_%.2f_of_%s", $kept, $sg) if $kept > 0 && $kept < $min_piece_kept;
+    }
+
+    # same-strand genes outside the merge that the model's CDS runs into: one more piece of
+    # this gene (absorbed), or a gene of its own (the model is wrong)
+    my (@absorb, @blocked);
+    unless ($wrong_strand) {
+        my ($model_start, $model_end);
+        for my $c (@gcds) {
+            $model_start = $c->[0] if !defined $model_start || $c->[0] < $model_start;
+            $model_end   = $c->[1] if !defined $model_end   || $c->[1] > $model_end;
+        }
+        my $model_positions;
+        my $key = "$g->{chr}:$g->{strand}";
+        for my $other_mender (@{ $menders_on{$key} // [] }) {
+            next if $other_mender eq $g->{id};
+            my $info = $gene_info{$other_mender};
+            next if $info->{end} < $model_start || $info->{start} > $model_end;
+            my @other_cds = placeholder_cds($other_mender);
+            push @blocked, "overlaps_merged_gene:$other_mender" if segments_overlap(\@gcds, \@other_cds);
+        }
+        for my $other (@{ $others_on{$key} // [] }) {
+            my $info = $other_info{$other};
+            next if $info->{end} < $model_start || $info->{start} > $model_end;
+            my @other_cds;
+            for my $tx (@{ $other_txs{$other} // [] }) { push @other_cds, @{ $other_tx_cds{$tx} // [] } }
+            next unless segments_overlap(\@gcds, \@other_cds);
+            if ($absorbed_by{$other}) {
+                push @blocked, "overlaps_absorbed_gene:$other";
+            } elsif (!defined $diamond) {
+                push @blocked, "overlaps_other_gene:$other";
+            } elsif ($gene_refs{$other} && $gene_refs{$other}{$ref}) {
+                push @absorb, $other;   # it hits this reference: a piece of the same gene
+            } elsif (!$gene_refs{$other}) {
+                # no hit to anything: absorbed when the model reads it in its own frame
+                unless ($model_positions) {
+                    my @ordered = transcription_order($g->{strand}, @gcds);
+                    my @model_segments;
+                    for my $c (@ordered) { push @model_segments, [$c->[0], $c->[1]] }
+                    $model_positions = codon_positions(\@model_segments, $g->{strand}, ($ordered[0][3] =~ /^[012]$/ ? $ordered[0][3] : 0));
+                }
+                my $longest = longest_other_tx($other);
+                my $fraction = defined $longest ? in_frame_fraction($model_positions, $other_tx_cds{$longest}, $g->{strand}) : 0;
+                if ($fraction >= $min_in_frame) { push @absorb, $other } else { push @blocked, "overlaps_other_gene:$other" }
+            } else {
+                push @blocked, "overlaps_other_gene:$other";   # it hits other references, not this one
+            }
+        }
+    }
+    $try{absorb} = \@absorb;
+
     my @why;
     push @why, sprintf("protein_cov_%.2f", $try{prot_cov}) if $try{prot_cov} < $min_prot_cov;
+    push @why, sprintf("identity_%.2f", $try{identity}) if defined $try{identity} && $try{identity} < $min_identity;
     push @why, "frameshift" if $try{fs} > 0;
     push @why, "inframe_stop" if $try{st} > 0;
     push @why, "opposite_strand" if $wrong_strand;
     push @why, "covers_${covered}_of_" . scalar(@sources) . "_sources" if $n_known == @sources && $covered < @sources;
     push @why, "source_spans_unknown" if $n_known < @sources;
+    push @why, @cut_down, @blocked;
     @try{qw(result reason)} = @why ? ("NOT_SUPPORTED", join(",", @why)) : ("SUPPORTED", ".");
     return \%try;
 }
 
 open my $rep, ">", $report or die "cant write $report: $!\n";
 print $rep join("\t", qw(new_gene_id merge_id rebuild_ref region prot_len prot_cov identity positive frameshifts stops
-                         n_cds sources_covered result reason ref_rank refs_tried rebuild_ref_desc)), "\n";
+                         n_cds sources_covered result reason ref_rank refs_tried rebuild_ref_desc refs_failed absorbed)), "\n";
 
 my %new_block;   # gid -> [lines] for SUPPORTED genes (replacing the placeholder transcripts)
 my %gene_attr;   # gid -> attribute string to append
-my ($n_sup, $n_not, $n_sup_later, $n_utr5, $n_utr3, $n_iso_genes, $n_iso_dropped) = (0, 0, 0, 0, 0, 0, 0);
+my ($n_sup, $n_not, $n_sup_later, $n_utr5, $n_utr3, $n_iso_genes, $n_iso_dropped, $n_absorbed) = (0, 0, 0, 0, 0, 0, 0, 0);
 mkdir $scratch unless -d $scratch;
 
 for my $item (@order) {
     next unless $item->[0] eq "mender";
     my $gid = $item->[1];
     my $g = $gene_info{$gid};
+    $g->{id} = $gid;
     my @refs;
     for my $ref (@{ $candidates{ $g->{merge_id} // "" } // [] }) {
         push @refs, $ref if defined $ref_seq{$ref} && $ref_seq{$ref} ne "";
@@ -423,7 +625,7 @@ for my $item (@order) {
     unless (@refs) {
         my $listed = $candidates{ $g->{merge_id} // "" } // [];
         print $rep join("\t", $gid, $g->{merge_id} // ".", $listed->[0] // ".", (".") x 9,
-                        "NOT_SUPPORTED", "no_reference_protein", ".", 0, "."), "\n";
+                        "NOT_SUPPORTED", "no_reference_protein", ".", 0, ".", ".", "."), "\n";
         $gene_attr{$gid} = ";miniprot_support=NOT_SUPPORTED:no_reference_protein";
         $n_not++;
         next;
@@ -436,11 +638,13 @@ for my $item (@order) {
 
     # candidates in rank order; the first SUPPORTED one is used, else the best-ranked is reported
     my ($chosen, $first, $rank, $tried) = (undef, undef, 0, 0);
+    my @failed;   # "reference=reason" of every candidate tried that did not support the merge
     for my $i (0 .. $#refs) {
         my $try = try_reference($g, $refs[$i], $region_fa, $r_start, $region);
         $tried++;
         $first //= $try;
         if ($try->{result} eq "SUPPORTED") { ($chosen, $rank) = ($try, $i + 1); last }
+        push @failed, "$refs[$i]=$try->{reason}";
     }
     unlink $region_fa;
     my $use = $chosen // $first;
@@ -454,7 +658,10 @@ for my $item (@order) {
     } else {
         push @row, (".") x 7;
     }
-    print $rep join("\t", @row, $result, $reason, $rank, $tried, $ref_desc{ $use->{ref} } // "."), "\n";
+    my @absorbed = $chosen ? @{ $chosen->{absorb} // [] } : ();
+    shift @failed unless $chosen;   # NOT_SUPPORTED: the first candidate's reason is the row's own reason
+    print $rep join("\t", @row, $result, $reason, $rank, $tried, $ref_desc{ $use->{ref} } // ".",
+                    (@failed ? join("|", @failed) : "."), (@absorbed ? join(",", @absorbed) : ".")), "\n";
 
     my $attrs = ";miniprot_support=$result" . ($reason ne "." ? ":$reason" : "")
               . ";miniprot_ref=$use->{ref};miniprot_ref_rank=$rank;miniprot_refs_tried=$tried";
@@ -472,6 +679,24 @@ for my $item (@order) {
         push @tx, [$c->[0], $c->[1], ($c->[3] =~ /^[012]$/ ? $c->[3] : 0)];
     }
     my @sources = @{ $g->{sources} };
+
+    # neighbouring genes taken into the merge: sources from here on (end pieces for the start
+    # and stop codon and the UTRs; merged_from; given back with the others if the merge fails)
+    for my $other (@absorbed) {
+        $absorbed_by{$other} = $gid;
+        $source_span{$other} = [ $other_info{$other}{start}, $other_info{$other}{end} ];
+        for my $tx (sort @{ $other_txs{$other} // [] }) {
+            $tx_gene{$tx} = $other;
+            push @{ $transcripts_of{$other} }, $tx;
+            next unless $other_tx_cds{$tx};
+            push @{ $source_txs{$other} }, { len => cds_length(@{ $other_tx_cds{$tx} }), cds => $other_tx_cds{$tx},
+                                             exons => $other_tx_exons{$tx} // [], tx => $tx };
+        }
+        @{ $source_txs{$other} } = sort by_cds_length_desc @{ $source_txs{$other} } if $source_txs{$other};
+        push @sources, $other;
+    }
+    $g->{absorbed} = [@absorbed];
+    $n_absorbed += @absorbed;
 
     # Start codon. miniprot's model begins where the reference alignment begins, which is
     # not a start codon when the N-terminus is poorly conserved. The 5'-most source fragment
@@ -627,12 +852,22 @@ close $rep;
 # write: SUPPORTED genes get the rebuilt model (gene span = model span); others keep theirs
 open my $out, ">", $out_gff or die "cant write $out_gff: $!\n";
 for my $item (@order) {
-    if ($item->[0] eq "line") { print $out "$item->[1]\n"; next }
+    if ($item->[0] eq "line") {
+        next if defined $item->[2] && $absorbed_by{ $item->[2] };   # an absorbed gene: now part of a merge
+        print $out "$item->[1]\n";
+        next;
+    }
     my $gid = $item->[1];
     my @f = split /\t/, $gene_info{$gid}{line};
     my $nb = $new_block{$gid};
     if ($nb) {
         @f[3, 4] = ($nb->{start}, $nb->{end});
+        my @absorbed = @{ $gene_info{$gid}{absorbed} // [] };
+        if (@absorbed) {
+            my $list = join(",", @absorbed);
+            $f[8] =~ s/(merged_from=[^;]+)/$1,$list/;
+            $f[8] .= ";absorbed=$list";
+        }
         $f[8] .= ($gene_attr{$gid} // "") . ";model_source=miniprot";
     } else {
         $f[8] .= $gene_attr{$gid} // "";
@@ -641,6 +876,15 @@ for my $item (@order) {
     for my $line ($nb ? @{ $nb->{lines} } : @{ $block{$gid} // [] }) { print $out "$line\n" }
 }
 close $out;
+# the absorbed genes join the source genes in the removed-genes GFF
+if (%absorbed_by) {
+    open my $removed_out, ">>", $removed_gff or die "cant append to $removed_gff: $!\n";
+    for my $other (sort keys %absorbed_by) {
+        for my $line (@{ $other_lines{$other} // [] }) { print $removed_out "$line\n" }
+    }
+    close $removed_out;
+}
+printf STDERR "  neighbouring genes absorbed into a merge: %d\n", $n_absorbed if $n_absorbed;
 printf STDERR "miniprot rebuild: %d SUPPORTED (rebuilt; %d by a lower-ranked reference), %d NOT_SUPPORTED (placeholder kept)\n",
     $n_sup, $n_sup_later, $n_not;
 printf STDERR "  UTRs put back from the source genes: 5' on %d, 3' on %d of the rebuilt models\n", $n_utr5, $n_utr3;

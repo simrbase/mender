@@ -173,6 +173,9 @@ my $run_miniprot      = cfg("miniprot", "run_miniprot", "yes");
 my $mp_flank          = cfg("miniprot", "flank",        "5000");
 my $mp_min_prot_cov   = cfg("miniprot", "min_prot_cov", "0.80");
 my $mp_max_refs       = cfg("miniprot", "max_refs",     "10");
+my $mp_min_identity   = cfg("miniprot", "min_identity",   "0.50");
+my $mp_min_piece_kept = cfg("miniprot", "min_piece_kept", "0.50");
+my $mp_min_in_frame   = cfg("miniprot", "min_in_frame",   "0.50");
 
 # config keys of the MSA junction scoring, removed 2026-09-28 (it did not separate
 # false merges from real ones): accepted but ignored, with a warning
@@ -258,6 +261,9 @@ my $perl_bin     = cfg("paths", "perl_bin",     "") || "perl";
         min_merged_cov     => $tv_min_mrgd_cov,
         min_ref_cov        => $tv_min_ref_cov,
         min_prot_cov       => $mp_min_prot_cov,
+        min_identity       => $mp_min_identity,
+        min_piece_kept     => $mp_min_piece_kept,
+        min_in_frame       => $mp_min_in_frame,
         overlap_min_frac   => $overlap_min_frac,
     );
     for my $key (sort keys %zeroone) {
@@ -764,6 +770,8 @@ if ($run_steps{6}) {
               . " --merge_table $validated_table --ref_fa $subject_fa --genome_fa $genome_fa"
               . " --out $output_gff --report $run_dir/miniprot.tsv --scratch $run_workdir"
               . " --flank $mp_flank --min_prot_cov $mp_min_prot_cov --max_refs $mp_max_refs --threads $threads"
+              . " --min_identity $mp_min_identity --min_piece_kept $mp_min_piece_kept --min_in_frame $mp_min_in_frame"
+              . (-s $diamond_out ? " --diamond $diamond_out" : "")
               . " --miniprot_bin $miniprot_bin --samtools_bin $samtools_bin",
               "Rebuild merged genes with miniprot");
     }
@@ -1239,6 +1247,9 @@ if ($run_steps{10}) {
     $r->("  run_miniprot:               " . ($run_miniprot =~ /^no$/i ? "no" : "yes"));
     $r->("  flank:                      $mp_flank bp");
     $r->("  min_prot_cov:               $mp_min_prot_cov");
+    $r->("  min_identity:               $mp_min_identity");
+    $r->("  min_piece_kept:             $mp_min_piece_kept");
+    $r->("  min_in_frame:               $mp_min_in_frame");
     $r->("  max_refs:                   $mp_max_refs");
     $r->("  run_dir:                    $run_dir");
     $r->("  run_workdir:                $run_workdir");

@@ -96,6 +96,9 @@ The MSA junction scoring keys (`min_junction_score`, `no_msa`, `aligner`, `w_con
 | `run_miniprot` | Rebuild each merged gene with miniprot in step 6 | `yes` | The merge's tiling reference proteins are aligned across the merged locus, best-ranked first. SUPPORTED: the placeholder model is replaced (real splice sites, missing exon recovered, start/stop codons completed from the end fragments when needed, their UTRs put back where the rebuilt start/stop is theirs). NOT_SUPPORTED: step 8 fails the merge (`NO_PROTEIN_SPAN`). Congeria negative control: 100/100 false merges NOT_SUPPORTED |
 | `flank` | bp added on each side of the merged gene for the miniprot search | `5000` | — |
 | `min_prot_cov` | Minimum fraction of the reference protein the alignment must cover | `0.80` | Also required: no frameshift, no in-frame stop, CDS over every source gene |
+| `min_identity` | Minimum identity of the miniprot alignment | `0.50` | Under it the reference is a distant relative or a paralog's transcript |
+| `min_piece_kept` | Fraction of each source gene's CDS the rebuilt model must keep | `0.50` | A piece cut down to less is a gene trimmed to fit its neighbour |
+| `min_in_frame` | A neighbouring gene with no DIAMOND hit is absorbed when the model reads this fraction of its CDS in frame | `0.50` | A neighbour that hits the model's reference is absorbed; any other overlapped gene makes the merge NOT_SUPPORTED |
 | `max_refs` | How many ranked reference candidates (`rebuild_candidates`, best first) to try | `10` (all written) | The first SUPPORTED one is used; `rebuild_ref` (miniprot.tsv, report.tsv), `miniprot_ref_rank` / `miniprot_refs_tried` record which and how many |
 
 ---
