@@ -104,6 +104,8 @@ The MSA junction scoring keys (`min_junction_score`, `no_msa`, `aligner`, `w_con
 | `min_in_frame` | A neighbouring gene with no DIAMOND hit is absorbed when the model reads this fraction of its CDS in frame | `0.50` | A neighbour that hits the model's reference is absorbed; any other overlapped gene makes the merge NOT_SUPPORTED |
 | `min_inside` | A neighbouring gene with no DIAMOND hit is also absorbed when this fraction of its CDS lies inside the model's CDS, in any frame | `0.90` | A short ORF called on top of a coding exon |
 | `min_transcript_identity` | Identity an own transcript must reach on the merged locus | `0.95` | Under it the transcript belongs to another locus |
+| `max_start_walk` | nt walked upstream, in frame, for an ATG when a protein-built model has no start codon | `300` | The nearest ATG met before any stop; `0` = off |
+| `max_stop_walk` | nt walked downstream, in frame, for a stop codon | `150` | `0` = off |
 | `max_refs` | How many ranked reference candidates (`rebuild_candidates`, best first) to try | `10` (all written) | The first SUPPORTED one is used; `rebuild_ref` (miniprot.tsv, report.tsv), `miniprot_ref_rank` / `miniprot_refs_tried` record which and how many |
 
 ---

@@ -815,6 +815,28 @@ not written to the PASS file (`dropped_transcripts_internal_stop=` /
 1,123 candidates in the Chamaeleo CCA3 run (675 of 24,837 genes have isoforms), none in
 Congeria (no isoforms annotated).
 
+### Ends of a rebuilt model, and merges of part of a chain
+
+- **Start and stop codons.** A model built from a protein starts and ends where the reference
+  aligns. Mender completes it, in this order: the end piece's own start (stop) codon when the
+  model's end lies inside that piece's CDS in frame (`from_fragment:<transcript>`); a walk in the
+  genome, in frame and in continuous sequence, upstream to the nearest ATG met before any stop
+  (`max_start_walk`, 300 nt) and downstream to the first stop (`max_stop_walk`, 150 nt), recorded
+  as `start_codon=extended_upstream:<n>nt` / `stop_codon=extended_downstream:<n>nt`; otherwise the
+  end is left as it is. No extension enters the CDS of another gene. A stop met first on the way
+  upstream means an exon is missing there, which no protein can place.
+- **`completeness=`** on the gene: `complete`, `5prime_partial`, `3prime_partial` or `partial`.
+  A model from an own transcript has its ORF's start and stop.
+- **Part of a chain.** When no reference supports a merge of three or more pieces, but one model's
+  single fault is that it covers some pieces and not the others, and the pieces it covers are two
+  or more and next to each other, those pieces are merged; `dropped_pieces=` lists the others,
+  which are genes of their own again (`dropped_pieces` column in `miniprot.tsv`).
+- **Limits on a reference** (all in `[miniprot]`): `min_prot_cov`, `min_identity` (0.50; 0.95 for an
+  own transcript), `min_piece_kept` (every piece keeps half its CDS in the model), and the
+  neighbour rule (`min_in_frame`, `min_inside`): a same-strand gene the model runs into is absorbed
+  when it hits the model's reference, or has no DIAMOND hit and is read in frame or lies inside
+  the model's CDS; any other overlapped gene fails that reference.
+
 ## Without IsoSeq
 
 IsoSeq is optional. If `isoseq_gff` is left blank in the config, steps 3 and

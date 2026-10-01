@@ -335,6 +335,96 @@ if (system("which gffread > /dev/null 2>&1") == 0 && system("which diamond > /de
   print "SKIP S1: gffread / diamond not in PATH\n";
 }
 
+# ---- R1-R9: the rules of the rebuild, each on its own annotation of the same gene
+{
+  my $columns = join("\t", qw(merge_id genes_in_order flag max_tiling_hits tiling_cov_pct tiling_ref)) . "\n";
+  # the gene's protein without its first 5 residues (R6) and without its last 5 (R7)
+  my $ref_no_start = substr($protein, 5);
+  my $ref_no_end   = substr($protein, 0, -5);
+  write_file("$dir/ref_rules.fa", ">REFP description:the gene's own protein\n$protein\n>REFND\n$ref_ntdiff\n>REFX\n$px\n"
+                                 . ">REFNS\n$ref_no_start\n>REFNE\n$ref_no_end\n");
+  # one case: an annotation, a merge row, extra rebuild options -> the merged gene's attributes,
+  # its CDS segments, the report row, the whole output GFF
+  my $run_case = sub { my ($tag, $annotation, $genes, $reference, $extra) = @_;
+    write_file("$dir/in_$tag.gff", join("\n", '##gff-version 3', @$annotation) . "\n");
+    write_file("$dir/merges_$tag.txt", $columns . "merge_1\t$genes\tCLEAN\t3\t95\t$reference\n");
+    system("perl $bin/merge_split_genes.pl --genome_fa $dir/genome.fa --removed $dir/removed_$tag.gff $dir/merges_$tag.txt "
+         . "$dir/in_$tag.gff $dir/merged_$tag.gff > $dir/merge_$tag.log 2>&1") == 0 or die "merge ($tag) failed: " . `tail -3 $dir/merge_$tag.log`;
+    my $st = system("perl $bin/rebuild_with_miniprot.pl --merged_gff $dir/merged_$tag.gff --removed_gff $dir/removed_$tag.gff "
+         . "--merge_table $dir/merges_$tag.txt --ref_fa $dir/ref_rules.fa --genome_fa $dir/genome.fa --out $dir/rebuilt_$tag.gff "
+         . "--report $dir/mp_$tag.tsv --scratch $dir --flank 2000 " . ($extra // '') . " > $dir/rebuild_$tag.log 2>&1");
+    check($st == 0, "rebuild_with_miniprot.pl runs ($tag)", `tail -3 $dir/rebuild_$tag.log`);
+    my ($gene_line, @segments) = ('');
+    my $output = '';
+    if (open my $fh, '<', "$dir/rebuilt_$tag.gff") {
+      while (my $line = <$fh>) { $output .= $line; chomp $line; my @f = split /\t/, $line;
+        next unless @f >= 9 && $f[1] eq 'Mender';
+        $gene_line = $f[8] if $f[2] eq 'gene';
+        push @segments, [@f[0, 3, 4, 7]] if $f[2] eq 'CDS' }
+      close $fh;
+    }
+    my $report = `tail -1 $dir/mp_$tag.tsv`;
+    return ($gene_line, [ sort by_start @segments ], $report, $output);
+  };
+  my @a_lines = $g_utr->('chrS', 'A', '+', [[$e0s, $e0e], [$e1s, $e1e - 60]], [[$e0s, $e0e], [$e1s, $e1e - 60]]);
+  my @b_lines = $g_utr->('chrS', 'B', '+', [[$e2s, $e2e], [$e3s, $e3e]], [[$e2s, $e2e], [$e3s, $e3e]]);
+
+  # R1: the identity floor
+  my ($floor_gene) = $run_case->('floor', [@a_lines, @b_lines], 'A,B', 'REFND', '--min_identity 0.99');   # miniprot aligns REFND from residue 31 on, at 0.97
+  check(scalar($floor_gene =~ /miniprot_support=NOT_SUPPORTED:[^;]*identity_0\.\d\d/), 'R1: a reference under --min_identity does not support the merge (identity_0.xx)', $floor_gene);
+
+  # R2: a piece that would keep a third of its CDS (600 nt of other CDS upstream, 300 nt in the gene)
+  my @a_long = $g_utr->('chrS', 'A', '+', [[201, 800], [$e0s, $e0e], [$e1s, $e1e - 60]], [[201, 800], [$e0s, $e0e], [$e1s, $e1e - 60]]);
+  my ($cut_gene) = $run_case->('cut', [@a_long, @b_lines], 'A,B', 'REFP');
+  check(scalar($cut_gene =~ /miniprot_support=NOT_SUPPORTED:[^;]*keeps_0\.33_of_A/), 'R2: a piece keeping under half its CDS in the model fails the merge (keeps_0.33_of_A)', $cut_gene);
+
+  # R3-R5: a gene between the pieces that the model runs into. A = exon 1, N = exon 2, B = exons 3-4
+  my @a_first = $g_utr->('chrS', 'A', '+', [[$e0s, $e0e]], [[$e0s, $e0e]]);
+  my @n_lines = $g_utr->('chrS', 'N', '+', [[$e1s, $e1e]], [[$e1s, $e1e]]);
+  write_file("$dir/hits_same.tsv",  "A-RA\tREFP\nN-RA\tREFP\nB-RA\tREFP\n");
+  write_file("$dir/hits_other.tsv", "A-RA\tREFP\nN-RA\tREFX\nB-RA\tREFP\n");
+  write_file("$dir/hits_none.tsv",  "A-RA\tREFP\nB-RA\tREFP\n");
+  my ($same_gene, $same_segments, $same_report, $same_output) = $run_case->('nsame', [@a_first, @n_lines, @b_lines], 'A,B', 'REFP', "--diamond $dir/hits_same.tsv");
+  my $removed_same = `cat $dir/removed_nsame.gff`;
+  check($same_gene =~ /miniprot_support=SUPPORTED;/ && $same_gene =~ /merged_from=A,B,N;/ && $same_gene =~ /absorbed=N(;|$)/
+        && $same_output !~ /\tgene\t[^\n]*ID=N(;|\n)/ && $removed_same =~ /ID=N(;|\n)/ && translate(cds_sequence(@$same_segments)) eq "$protein*",
+        'R3: a neighbour hitting the model\'s reference is absorbed (merged_from, absorbed=, out of the GFF, in removed)', $same_gene);
+  my ($other_gene) = $run_case->('nother', [@a_first, @n_lines, @b_lines], 'A,B', 'REFP', "--diamond $dir/hits_other.tsv");
+  check(scalar($other_gene =~ /miniprot_support=NOT_SUPPORTED:[^;]*overlaps_other_gene:N/), 'R4: a neighbour hitting another reference blocks the merge (overlaps_other_gene:N)', $other_gene);
+  my ($none_gene) = $run_case->('nnone', [@a_first, @n_lines, @b_lines], 'A,B', 'REFP', "--diamond $dir/hits_none.tsv");
+  check($none_gene =~ /miniprot_support=SUPPORTED;/ && $none_gene =~ /absorbed=N(;|$)/, 'R5: a neighbour with no hit, read in frame, is absorbed', $none_gene);
+  my ($blind_gene) = $run_case->('nblind', [@a_first, @n_lines, @b_lines], 'A,B', 'REFP');
+  check(scalar($blind_gene =~ /miniprot_support=NOT_SUPPORTED:[^;]*overlaps_other_gene:N/), 'R5: without --diamond an overlapped neighbour blocks the merge', $blind_gene);
+
+  # R6: no start from the reference (its first 5 residues are missing) or from piece A (its CDS starts at
+  # codon 11): the walk upstream finds the nearest ATG before any stop
+  my @a_late = $g_utr->('chrS', 'A', '+', [[$e0s + 30, $e0e], [$e1s, $e1e - 60]], [[$e0s + 30, $e0e], [$e1s, $e1e - 60]]);
+  my ($walk_gene, $walk_segments) = $run_case->('wstart', [@a_late, @b_lines], 'A,B', 'REFNS');
+  my ($walked_start) = $walk_gene =~ /start_codon=extended_upstream:(\d+)nt/;
+  my $walk_protein = translate(cds_sequence(@$walk_segments));
+  check(defined $walked_start && $walked_start % 3 == 0 && $walk_protein =~ /^M/ && "$protein*" =~ /\Q$walk_protein\E$/
+        && $walk_gene =~ /completeness=complete/,
+        'R6: a model without a start codon is extended upstream to the nearest in-frame ATG (start_codon=extended_upstream, complete)', $walk_gene);
+  my ($nowalk_gene) = $run_case->('wstart0', [@a_late, @b_lines], 'A,B', 'REFNS', '--max_start_walk 0');
+  check($nowalk_gene =~ /start_codon=incomplete/ && $nowalk_gene =~ /completeness=5prime_partial/,
+        'R6: with the walk off the model stays start_codon=incomplete, completeness=5prime_partial', $nowalk_gene);
+
+  # R7: no stop from the reference (its last 5 residues are missing) or from piece B (its CDS ends 33 nt
+  # early): the walk downstream reaches the gene's stop codon
+  my @b_short = $g_utr->('chrS', 'B', '+', [[$e2s, $e2e], [$e3s, $e3e - 33]], [[$e2s, $e2e], [$e3s, $e3e - 33]]);
+  my ($stop_gene, $stop_segments) = $run_case->('wstop', [@a_lines, @b_short], 'A,B', 'REFNE');
+  check($stop_gene =~ /stop_codon=extended_downstream:18nt/ && translate(cds_sequence(@$stop_segments)) eq "$protein*" && $stop_gene =~ /completeness=complete/,
+        'R7: a model without a stop codon is extended downstream to the first in-frame stop (18 nt: 5 codons and the stop)', $stop_gene);
+
+  # R8: three pieces, the third (C, 300 nt of other sequence 1 kb downstream) not part of the gene: the
+  # model covers A and B, so they are merged and C is a gene of its own again
+  my @c_lines = $g_utr->('chrS', 'C', '+', [[$e3e + 1001, $e3e + 1300]], [[$e3e + 1001, $e3e + 1300]]);
+  my ($chain_gene, $chain_segments, $chain_report, $chain_output) = $run_case->('chain', [@a_lines, @b_lines, @c_lines], 'A,B,C', 'REFP');
+  check($chain_gene =~ /miniprot_support=SUPPORTED;/ && $chain_gene =~ /merged_from=A,B;/ && $chain_gene =~ /dropped_pieces=C(;|$)/
+        && $chain_output =~ /\tgene\t[^\n]*ID=C(;|\n)/ && translate(cds_sequence(@$chain_segments)) eq "$protein*" && $chain_report =~ /\tC$/,
+        'R8: a model covering two of three pieces merges those two; the third goes back as its own gene (dropped_pieces=C)', $chain_gene);
+}
+
 # ---- T1-T3: the species' own transcript as the reference (nucleotides, minimap2)
 if (system("which minimap2 > /dev/null 2>&1") == 0) {
   # the gene's mRNA: 40 nt of 5' UTR, the four exons, 50 nt of 3' UTR (UTRs = the genome next to the gene)

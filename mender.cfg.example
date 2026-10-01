@@ -508,6 +508,15 @@ min_inside = 0.90
 ## at this identity or more to be used.
 min_transcript_identity = 0.95
 
+## max_start_walk / max_stop_walk: a protein-built model that has no start (stop) codon, and
+## whose end piece cannot give one, is extended in the genome, in frame, in continuous sequence:
+## upstream to the nearest ATG met before any stop, at most max_start_walk nt; downstream to the
+## first stop, at most max_stop_walk nt. Recorded on the gene (start_codon=extended_upstream:<n>nt,
+## stop_codon=extended_downstream:<n>nt); completeness= says whether the model is complete or
+## 5prime_partial / 3prime_partial / partial. 0 turns a walk off.
+max_start_walk = 300
+max_stop_walk = 150
+
 ## max_refs: how many of the ranked reference candidates to try. Every candidate tiles
 ## the fragments, and SUPPORTED still needs one alignment over every fragment, so trying
 ## more does not let a false merge through (Congeria negative control). The candidates are

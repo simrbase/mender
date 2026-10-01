@@ -69,6 +69,24 @@ use Getopt::Long;
 ## (and absorbed=), left out of --out and appended to --removed_gff, so a merge that later
 ## fails gives it back with the other source genes. It counts as an end piece for the
 ## start / stop codon and the UTRs.
+## Ends of a protein-built model. A protein alignment starts and ends where the reference
+## aligns, which need not be a start or stop codon. In order:
+##   1. the end piece's own start (stop) codon, when the model's end lies inside that piece's
+##      CDS in its reading frame (start_codon / stop_codon = from_fragment:<transcript>);
+##   2. a walk in the genome, in frame, in continuous sequence (no splice is assumed): upstream
+##      to the nearest ATG met before any stop codon, within --max_start_walk nt (default 300):
+##      start_codon=extended_upstream:<n>nt; downstream to the first stop codon within
+##      --max_stop_walk nt (default 150): stop_codon=extended_downstream:<n>nt. The extension
+##      is not made when it would enter the CDS of another gene;
+##   3. otherwise the end is left as it is: start_codon=incomplete / stop_codon=absent.
+## completeness=complete | 5prime_partial | 3prime_partial | partial on the gene says which.
+## A stop met first on the way upstream means an exon is missing there; no protein can place
+## it, and none is guessed.
+## Part of a chain. When no reference supports a merge of three or more pieces, but one model
+## fails for a single reason -- it covers some of the pieces and not the others -- and the
+## pieces it covers are two or more, next to each other in the chain, that model is used for
+## those pieces: merged_from lists them, dropped_pieces= the others, which go back into the
+## annotation as the genes they were.
 ## UTRs: a protein has none, so a rebuilt model is CDS-only unless its ends are the source
 ## genes' ends. When the rebuilt start codon is at the same genome position as the 5' source
 ## gene's CDS start, that gene's 5' UTR (its exons upstream of the start, and the untranslated
@@ -126,6 +144,8 @@ my $min_inside     = 0.90;   # ... or when this much of its CDS lies inside the 
 my ($transcripts_fa, $transcript_orfs);   # the species' own transcripts and their ORF table (prepare_transcripts.pl)
 my $minimap2_bin = "minimap2";
 my $min_transcript_identity = 0.95;       # an own transcript must align at this identity: below it, it is another locus's transcript
+my $max_start_walk = 300;    # nt walked upstream, in frame, for an ATG
+my $max_stop_walk  = 150;    # nt walked downstream, in frame, for a stop codon
 my $diamond;                 # step 2's DIAMOND output: which references each gene hits (neighbour check)
 my $max_refs     = 10;   # = the candidates find_split_genes.pl writes; often several isoforms of one gene
 GetOptions(
@@ -147,6 +167,8 @@ GetOptions(
     "min_piece_kept=f" => \$min_piece_kept,
     "min_in_frame=f"   => \$min_in_frame,
     "min_inside=f"     => \$min_inside,
+    "max_start_walk=i" => \$max_start_walk,
+    "max_stop_walk=i"  => \$max_stop_walk,
     "diamond=s"        => \$diamond,
     "transcripts_fa=s"  => \$transcripts_fa,
     "transcript_orfs=s" => \$transcript_orfs,
@@ -324,6 +346,8 @@ close $in;
 my %source_span;   # source gene id -> [start, end]
 my (%tx_gene, %tx_cds, %tx_exons);   # source transcript -> gene; -> [[start, end, phase]]; -> [[start, end]]
 my %transcripts_of;                  # source gene -> [its transcripts]
+my %removed_lines;                   # source gene -> its lines, to put a dropped piece back
+my $removed_gene;
 open my $rm, "<", $removed_gff or die "cant open $removed_gff: $!\n";
 while (my $line = <$rm>) {
     chomp $line;
@@ -331,6 +355,8 @@ while (my $line = <$rm>) {
     next unless @f >= 9;
     my ($fid) = $f[8] =~ /ID=([^;]+)/;
     my ($parent) = $f[8] =~ /Parent=([^;]+)/;
+    $removed_gene = $fid if $f[2] eq "gene";
+    push @{ $removed_lines{$removed_gene} }, $line if defined $removed_gene;
     if ($f[2] eq "gene") {
         $source_span{$fid} = [$f[3], $f[4]] if defined $fid;
     } elsif ($f[2] eq "mRNA" && defined $fid && defined $parent) {
@@ -379,6 +405,7 @@ my %gene_refs;
 if (defined $diamond) {
     open my $dm, "<", $diamond or die "cant open $diamond: $!\n";
     while (my $line = <$dm>) {
+        chomp $line;
         my ($query, $subject) = split /\t/, $line;
         next unless defined $subject;
         my $gene = $other_tx_gene{$query} // (exists $other_info{$query} ? $query : undef);
@@ -449,6 +476,11 @@ sub longest_other_tx {
     return $best;
 }
 
+# source genes by their start on the genome, then id
+sub by_source_start($$) {
+    my ($left, $right) = @_;
+    return ($source_span{$left} // [0])->[0] <=> ($source_span{$right} // [0])->[0] || $left cmp $right;
+}
 # segment comparators for sort ([start, end, ...]); sort passes the two elements in @_
 sub by_start_ascending($$) { my ($left, $right) = @_; return $left->[0] <=> $right->[0] }
 sub by_end_descending($$)  { my ($left, $right) = @_; return $right->[1] <=> $left->[1] }
@@ -530,6 +562,77 @@ sub set_phases {
     }
 }
 
+# nt from $first_base (the first base of the model's first codon) upstream to the first base
+# of the nearest in-frame ATG met before any stop codon, within $max_start_walk; undef if a
+# stop comes first or no ATG is met
+sub walk_to_start {
+    my ($chr, $first_base, $strand) = @_;
+    my $window = $max_start_walk - $max_start_walk % 3;
+    my $upstream;
+    if ($strand eq "-") {
+        my $to = $first_base + $window;
+        $to = $seq_len{$chr} if defined $seq_len{$chr} && $to > $seq_len{$chr};
+        return undef if $to <= $first_base;
+        $upstream = genome_bases($chr, $first_base + 1, $to, "-");
+    } else {
+        my $from = $first_base - $window;
+        $from = 1 if $from < 1;
+        return undef if $from >= $first_base;
+        $upstream = genome_bases($chr, $from, $first_base - 1, "+");
+    }
+    # read 5' to 3' on the gene's strand: the codon just upstream of the model is the last one
+    for (my $walked = 3; $walked <= length $upstream; $walked += 3) {
+        my $codon = substr($upstream, length($upstream) - $walked, 3);
+        return undef if $codon =~ /^(?:TAA|TAG|TGA)$/;
+        return $walked if $codon eq "ATG";
+    }
+    return undef;
+}
+# nt from $last_base (the last base of the model's last codon) downstream to the last base of
+# the first in-frame stop codon, within $max_stop_walk; undef if none is met
+sub walk_to_stop {
+    my ($chr, $last_base, $strand) = @_;
+    my $window = $max_stop_walk - $max_stop_walk % 3;
+    my $downstream;
+    if ($strand eq "-") {
+        my $from = $last_base - $window;
+        $from = 1 if $from < 1;
+        return undef if $from >= $last_base;
+        $downstream = genome_bases($chr, $from, $last_base - 1, "-");
+    } else {
+        my $to = $last_base + $window;
+        $to = $seq_len{$chr} if defined $seq_len{$chr} && $to > $seq_len{$chr};
+        return undef if $to <= $last_base;
+        $downstream = genome_bases($chr, $last_base + 1, $to, "+");
+    }
+    for (my $walked = 3; $walked <= length $downstream; $walked += 3) {
+        return $walked if substr($downstream, $walked - 3, 3) =~ /^(?:TAA|TAG|TGA)$/;
+    }
+    return undef;
+}
+# does chr:from-to on the gene's strand hold CDS of a gene outside this merge (and not absorbed by it)?
+sub stretch_in_other_cds {
+    my ($g, $from, $to) = @_;
+    my $key = "$g->{chr}:$g->{strand}";
+    my @stretch = ([$from, $to]);
+    for my $other (@{ $others_on{$key} // [] }) {
+        next if ($absorbed_by{$other} // "") eq $g->{id};
+        my $info = $other_info{$other};
+        next if $info->{end} < $from || $info->{start} > $to;
+        for my $tx (@{ $other_txs{$other} // [] }) {
+            return 1 if segments_overlap(\@stretch, $other_tx_cds{$tx} // []);
+        }
+    }
+    for my $other_mender (@{ $menders_on{$key} // [] }) {
+        next if $other_mender eq $g->{id};
+        my $info = $gene_info{$other_mender};
+        next if $info->{end} < $from || $info->{start} > $to;
+        my @other_cds = placeholder_cds($other_mender);
+        return 1 if segments_overlap(\@stretch, \@other_cds);
+    }
+    return 0;
+}
+
 # Align one reference protein to the region and judge the Rank=1 alignment.
 # Returns { ref, result, reason, prot_len, prot_cov, identity, positive, fs, st, gcds, covered, stop }.
 sub try_reference {
@@ -604,6 +707,7 @@ sub judge {
     # unknown). An exon placed in a source's intron or UTR does not cover it.
     my @sources = @{ $g->{sources} };
     my ($covered, $n_known) = (0, 0);
+    my @covered_sources;
     for my $sg (@sources) {
         my $span = $source_span{$sg} or next;
         $n_known++;
@@ -618,8 +722,10 @@ sub judge {
             last if $shares;
         }
         $covered++ if $shares;
+        push @covered_sources, $sg if $shares;
     }
     $try->{covered} = $covered;
+    $try->{covered_sources} = \@covered_sources;
 
     # every source gene must keep most of its own CDS in the model
     my @cut_down;
@@ -690,6 +796,8 @@ sub judge {
     push @why, "covers_${covered}_of_" . scalar(@sources) . "_sources" if $n_known == @sources && $covered < @sources;
     push @why, "source_spans_unknown" if $n_known < @sources;
     push @why, @{ $try->{extra_why} // [] }, @cut_down, @blocked;
+    # the model's one fault is that it leaves some pieces out (see "Part of a chain")
+    $try->{only_uncovered} = (@why == 1 && $why[0] =~ /^covers_\d+_of_\d+_sources$/) ? 1 : 0;
     @{$try}{qw(result reason)} = @why ? ("NOT_SUPPORTED", join(",", @why)) : ("SUPPORTED", ".");
     return $try;
 }
@@ -841,11 +949,11 @@ sub try_transcript {
 
 open my $rep, ">", $report or die "cant write $report: $!\n";
 print $rep join("\t", qw(new_gene_id merge_id rebuild_ref region prot_len prot_cov identity positive frameshifts stops
-                         n_cds sources_covered result reason ref_rank refs_tried rebuild_ref_desc refs_failed absorbed evidence)), "\n";
+                         n_cds sources_covered result reason ref_rank refs_tried rebuild_ref_desc refs_failed absorbed evidence dropped_pieces)), "\n";
 
 my %new_block;   # gid -> [lines] for SUPPORTED genes (replacing the placeholder transcripts)
 my %gene_attr;   # gid -> attribute string to append
-my ($n_sup, $n_not, $n_sup_later, $n_utr5, $n_utr3, $n_iso_genes, $n_iso_dropped, $n_absorbed, $n_from_transcript) = (0, 0, 0, 0, 0, 0, 0, 0, 0);
+my ($n_sup, $n_not, $n_sup_later, $n_utr5, $n_utr3, $n_iso_genes, $n_iso_dropped, $n_absorbed, $n_from_transcript, $n_subchain, $n_start_walk, $n_stop_walk) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 mkdir $scratch unless -d $scratch;
 
 for my $item (@order) {
@@ -860,7 +968,7 @@ for my $item (@order) {
     unless (@refs) {
         my $listed = $candidates{ $g->{merge_id} // "" } // [];
         print $rep join("\t", $gid, $g->{merge_id} // ".", $listed->[0] // ".", (".") x 9,
-                        "NOT_SUPPORTED", "no_reference_protein", ".", 0, ".", ".", ".", "."), "\n";
+                        "NOT_SUPPORTED", "no_reference_protein", ".", 0, ".", ".", ".", ".", "."), "\n";
         $gene_attr{$gid} = ";miniprot_support=NOT_SUPPORTED:no_reference_protein";
         $n_not++;
         next;
@@ -881,6 +989,7 @@ for my $item (@order) {
     # candidates in rank order; the first SUPPORTED one is used, else the best-ranked is reported
     my ($chosen, $first, $rank, $tried) = (undef, undef, 0, 0);
     my @failed;   # "reference=reason" of every candidate tried that did not support the merge
+    my @tries;
     for my $i (0 .. $#refs) {
         my $try;
         if ($own_orf{ $refs[$i] }) {
@@ -900,8 +1009,34 @@ for my $item (@order) {
         $first //= $try;
         if ($try->{result} eq "SUPPORTED") { ($chosen, $rank) = ($try, $i + 1); last }
         push @failed, "$refs[$i]=$try->{reason}";
+        push @tries, $try;
     }
     unlink $region_fa;
+
+    # Part of a chain: no reference supports the whole merge, but a model's one fault is that it
+    # leaves pieces out, and the two or more it covers are next to each other in the chain
+    my @dropped;
+    if (!$chosen && @{ $g->{sources} } >= 3) {
+        my @in_order = sort by_source_start @{ $g->{sources} };
+        for my $i (0 .. $#tries) {
+            my $try = $tries[$i];
+            next unless $try->{only_uncovered} && @{ $try->{covered_sources} } >= 2;
+            my %is_covered;
+            for my $source (@{ $try->{covered_sources} }) { $is_covered{$source} = 1 }
+            my @positions;
+            for my $position (0 .. $#in_order) { push @positions, $position if $is_covered{ $in_order[$position] } }
+            next unless $positions[-1] - $positions[0] + 1 == @positions;   # next to each other
+            for my $source (@in_order) { push @dropped, $source unless $is_covered{$source} }
+            ($chosen, $rank) = ($try, $i + 1);
+            @{$try}{qw(result reason)} = ("SUPPORTED", ".");
+            $try->{covered} = scalar @positions;
+            $g->{sources} = [ @in_order[@positions] ];
+            $g->{dropped} = [@dropped];
+            splice @failed, $i, 1;
+            $n_subchain++;
+            last;
+        }
+    }
     my $use = $chosen // $first;
     $rank = 1 unless $chosen;
 
@@ -917,7 +1052,7 @@ for my $item (@order) {
     shift @failed unless $chosen;   # NOT_SUPPORTED: the first candidate's reason is the row's own reason
     print $rep join("\t", @row, $result, $reason, $rank, $tried, $ref_desc{ $use->{ref} } // ".",
                     (@failed ? join("|", @failed) : "."), (@absorbed ? join(",", @absorbed) : "."),
-                    ($chosen ? $chosen->{evidence} : ".")), "\n";
+                    ($chosen ? $chosen->{evidence} : "."), (@dropped ? join(",", @dropped) : ".")), "\n";
 
     my $attrs = ";miniprot_support=$result" . ($reason ne "." ? ":$reason" : "")
               . ";miniprot_ref=$use->{ref};miniprot_ref_rank=$rank;miniprot_refs_tried=$tried";
@@ -984,6 +1119,21 @@ for my $item (@order) {
             last;
         }
     }
+    # still no start codon (a protein-built model): the nearest in-frame ATG upstream, in
+    # continuous sequence, before any stop
+    if ($start_note eq "incomplete" && !$use->{tx_exons}) {
+        my $first_base = $strand eq "-" ? $tx[0][1] - $tx[0][2] : $tx[0][0] + $tx[0][2];
+        my $walked = walk_to_start($g->{chr}, $first_base, $strand);
+        if (defined $walked) {
+            my ($from, $to) = $strand eq "-" ? ($first_base + 1, $first_base + $walked) : ($first_base - $walked, $first_base - 1);
+            unless (stretch_in_other_cds($g, $from, $to)) {
+                if ($strand eq "-") { $tx[0][1] = $to } else { $tx[0][0] = $from }
+                $tx[0][2] = 0;
+                $start_note = "extended_upstream:${walked}nt";
+                $n_start_walk++;
+            }
+        }
+    }
     set_phases(\@tx, $start_note eq "incomplete" ? $tx[0][2] : 0);
 
     # Stop codon, the same way at the 3' end: when miniprot's model ends without a stop codon
@@ -1015,6 +1165,21 @@ for my $item (@order) {
             $end_note = "from_fragment:$cand->{tx}";
             set_phases(\@tx, $tx[0][2]);
             last;
+        }
+    }
+    # still no stop codon: the first in-frame stop downstream, in continuous sequence
+    if ($end_note eq "absent" && !$use->{tx_exons}) {
+        my $model_coding = -$tx[0][2];
+        for my $seg (@tx) { $model_coding += $seg->[1] - $seg->[0] + 1 }
+        my $last_base = $strand eq "-" ? $tx[-1][0] : $tx[-1][1];
+        my $walked = $model_coding % 3 == 0 ? walk_to_stop($g->{chr}, $last_base, $strand) : undef;
+        if (defined $walked) {
+            my ($from, $to) = $strand eq "-" ? ($last_base - $walked, $last_base - 1) : ($last_base + 1, $last_base + $walked);
+            unless (stretch_in_other_cds($g, $from, $to)) {
+                if ($strand eq "-") { $tx[-1][0] = $from } else { $tx[-1][1] = $to }
+                $end_note = "extended_downstream:${walked}nt";
+                $n_stop_walk++;
+            }
         }
     }
     # UTRs from the source genes, only where the rebuilt CDS starts (ends) exactly where the
@@ -1071,6 +1236,9 @@ for my $item (@order) {
 
     $attrs .= ";start_codon=$start_note;stop_codon=$end_note;utr5=$utr_note{5};utr3=$utr_note{3}";
     $attrs .= ";rebuild_evidence=$use->{evidence}";
+    my ($has_start, $has_stop) = ($start_note ne "incomplete", $end_note ne "absent");
+    $attrs .= ";completeness=" . ($has_start && $has_stop ? "complete" : $has_start ? "3prime_partial" : $has_stop ? "5prime_partial" : "partial");
+    $attrs .= ";dropped_pieces=" . join(",", @dropped) if @dropped;
     $attrs .= ";transcript_orf_indel=yes" if $use->{orf_indel};
     my $model_source = $use->{tx_exons} ? "transcript" : "miniprot";
     $n_from_transcript++ if $use->{tx_exons};
@@ -1137,6 +1305,11 @@ for my $item (@order) {
     my $nb = $new_block{$gid};
     if ($nb) {
         @f[3, 4] = ($nb->{start}, $nb->{end});
+        if (@{ $gene_info{$gid}{dropped} // [] }) {
+            # the merge is of the pieces the model covers
+            my $kept = join(",", @{ $gene_info{$gid}{sources} });
+            $f[8] =~ s/merged_from=[^;]+/merged_from=$kept/;
+        }
         my @absorbed = @{ $gene_info{$gid}{absorbed} // [] };
         if (@absorbed) {
             my $list = join(",", @absorbed);
@@ -1149,6 +1322,12 @@ for my $item (@order) {
     }
     print $out join("\t", @f), "\n";
     for my $line ($nb ? @{ $nb->{lines} } : @{ $block{$gid} // [] }) { print $out "$line\n" }
+    # the pieces a part-of-a-chain merge left out are genes of their own again
+    if ($nb) {
+        for my $dropped (@{ $gene_info{$gid}{dropped} // [] }) {
+            for my $line (@{ $removed_lines{$dropped} // [] }) { print $out "$line\n" }
+        }
+    }
 }
 close $out;
 # the absorbed genes join the source genes in the removed-genes GFF
@@ -1159,6 +1338,8 @@ if (%absorbed_by) {
     }
     close $removed_out;
 }
+printf STDERR "  part of the chain merged, the other pieces put back: %d merges\n", $n_subchain if $n_subchain;
+printf STDERR "  ends completed by a walk in the genome: start codon %d, stop codon %d\n", $n_start_walk, $n_stop_walk;
 printf STDERR "  rebuilt from an own transcript: %d\n", $n_from_transcript if %own_orf;
 printf STDERR "  neighbouring genes absorbed into a merge: %d\n", $n_absorbed if $n_absorbed;
 printf STDERR "miniprot rebuild: %d SUPPORTED (rebuilt; %d by a lower-ranked reference), %d NOT_SUPPORTED (placeholder kept)\n",

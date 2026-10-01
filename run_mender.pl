@@ -183,6 +183,8 @@ my $mp_min_piece_kept = cfg("miniprot", "min_piece_kept", "0.50");
 my $mp_min_in_frame   = cfg("miniprot", "min_in_frame",   "0.50");
 my $mp_min_inside     = cfg("miniprot", "min_inside",     "0.90");
 my $mp_min_tx_identity = cfg("miniprot", "min_transcript_identity", "0.95");
+my $mp_max_start_walk = cfg("miniprot", "max_start_walk", "300");
+my $mp_max_stop_walk  = cfg("miniprot", "max_stop_walk",  "150");
 
 # config keys of the MSA junction scoring, removed 2026-09-28 (it did not separate
 # false merges from real ones): accepted but ignored, with a warning
@@ -257,6 +259,8 @@ my $perl_bin     = cfg("paths", "perl_bin",     "") || "perl";
         isoseq_min_spanning  => $isoseq_min_span,
         flank                => $mp_flank,
         max_refs             => $mp_max_refs,
+        max_start_walk       => $mp_max_start_walk,
+        max_stop_walk        => $mp_max_stop_walk,
         large_span_warn      => $large_span_warn,
         large_span_hard      => $large_span_hard,
     );
@@ -808,6 +812,7 @@ if ($run_steps{6}) {
               . " --out $output_gff --report $run_dir/miniprot.tsv --scratch $run_workdir"
               . " --flank $mp_flank --min_prot_cov $mp_min_prot_cov --max_refs $mp_max_refs --threads $threads"
               . " --min_identity $mp_min_identity --min_piece_kept $mp_min_piece_kept --min_in_frame $mp_min_in_frame --min_inside $mp_min_inside"
+              . " --max_start_walk $mp_max_start_walk --max_stop_walk $mp_max_stop_walk"
               . (-s $diamond_out ? " --diamond $diamond_out" : "")
               . ($transcripts_fa ? " --transcripts_fa $transcripts_fa --transcript_orfs $own_orfs_tsv"
                                  . " --minimap2_bin $minimap2_bin --min_transcript_identity $mp_min_tx_identity" : "")
