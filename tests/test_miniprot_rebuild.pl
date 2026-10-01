@@ -335,5 +335,15 @@ if (system("which gffread > /dev/null 2>&1") == 0 && system("which diamond > /de
   print "SKIP S1: gffread / diamond not in PATH\n";
 }
 
+# ---- F1: a miniprot run that fails stops the rebuild; it is not reported as no_alignment
+{
+  my $st = system("perl $bin/rebuild_with_miniprot.pl --merged_gff $dir/merged.gff --removed_gff $dir/removed.gff "
+                . "--merge_table $dir/merges.txt --ref_fa $dir/ref.fa --genome_fa $dir/genome.fa --out $dir/rebuilt_fail.gff "
+                . "--report $dir/mp_fail.tsv --scratch $dir --flank 2000 --miniprot_bin false > $dir/rebuild_fail.log 2>&1");
+  my $log = `cat $dir/rebuild_fail.log`;
+  check($st != 0 && $log =~ /miniprot failed on \S+ vs \S+ \(exit 1/,
+        'F1: a failing miniprot stops the script with the reference and region named', $log);
+}
+
 print $failed ? "\n$failed FAILED, $passed passed\n" : "all $passed checks passed\n";
 exit($failed ? 1 : 0);

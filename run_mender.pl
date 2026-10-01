@@ -122,6 +122,10 @@ my $removed_gff    = "$run_dir/removed.gff";
 # diamond
 my $threads       = cfg("diamond", "threads",  "4");
 my $evalue        = cfg("diamond", "evalue",   "1e-20");
+# hits kept per query (DIAMOND's own default is 25) and the sensitivity mode (blank = DIAMOND's
+# default). A reference set with many isoforms per gene fills 25 hits with one gene's isoforms.
+my $max_target_seqs = cfg("diamond", "max_target_seqs", "25");
+my $dmnd_sensitivity = cfg("diamond", "sensitivity", "");
 
 # ids — substitute [DATE] token
 my $gene_template = cfg("ids", "gene_template",
@@ -218,12 +222,16 @@ my $perl_bin     = cfg("paths", "perl_bin",     "") || "perl";
         push @errors, "require_isoseq: must be FULL_SPAN, PARTIAL_SPAN, or NO_SPANNERS (or blank), got '$require_isoseq'"
             unless $require_isoseq =~ /^(FULL_SPAN|PARTIAL_SPAN|NO_SPANNERS)$/;
     }
+    push @errors, "sensitivity: must be blank or one of fast, mid-sensitive, sensitive, more-sensitive, "
+        . "very-sensitive, ultra-sensitive, got '$dmnd_sensitivity'"
+        unless $dmnd_sensitivity =~ /^(?:|fast|mid-sensitive|sensitive|more-sensitive|very-sensitive|ultra-sensitive)$/;
     push @warnings, "obsolete MSA key(s) ignored (the MSA junction scoring was removed): "
         . join(", ", @obsolete_msa_keys) if @obsolete_msa_keys;
 
     # numeric keys
     my %numeric = (
         threads              => $threads,
+        max_target_seqs      => $max_target_seqs,
         min_tiling           => $min_tiling,
         min_cov              => $min_cov,
         max_dist             => $max_dist,
@@ -618,6 +626,8 @@ if ($run_steps{2}) {
             "qstart qend sstart send evalue bitscore scovhsp slen qcovhsp qlen " .
             "--threads $threads " .
             "--evalue $evalue " .
+            "--max-target-seqs $max_target_seqs " .
+            ($dmnd_sensitivity ne "" ? "--$dmnd_sensitivity " : "") .
             "--out $diamond_out",
             "Run diamond blastp"
         );
@@ -986,6 +996,30 @@ if ($run_steps{9}) {
             $n_review_excl = (scalar keys %exclude) - $before;
         }
 
+        # Transcripts step 8 dropped from a PASS gene (internal stop, or no reference covering
+        # enough of the protein): pass.gff3 records them on the gene line. merges.gff, which
+        # the final GFF is written from, still has them.
+        my %dropped_tx;     # mender_gene_id -> { transcript id => 1 }
+        my %dropped_attrs;  # mender_gene_id -> ";dropped_transcripts_...=..." to carry over
+        my $pass_gff_in = "$tv_out/pass.gff3";
+        if (open my $fh, "<", $pass_gff_in) {
+            while (my $line = <$fh>) {
+                next unless $line =~ /\tgene\t/;
+                chomp $line;
+                my $attr_str = (split /\t/, $line)[8] // "";
+                my ($gid) = $attr_str =~ /\bID=([^;]+)/;
+                next unless defined $gid;
+                for my $key ("dropped_transcripts_internal_stop", "dropped_transcripts_low_cov") {
+                    my ($list) = $attr_str =~ /\b$key=([^;]+)/;
+                    next unless defined $list;
+                    for my $tid (split /,/, $list) { $dropped_tx{$gid}{$tid} = 1 }
+                    $dropped_attrs{$gid} .= ";$key=$list";
+                }
+            }
+            close $fh;
+        }
+        my $n_tx_dropped = 0;
+
         # Load source gene blocks from removed_genes.gff
         my %removed_blocks;  # source_gene_id -> [gff lines]
         if (-f $removed_gff) {
@@ -1027,6 +1061,21 @@ if ($run_steps{9}) {
                         my $ta = $transl_attrs{$cur_id};
                         $cur_block[0] .= ";transl_result=$ta->{result}";
                     }
+                    # leave out the transcripts step 8 dropped, with their exons / CDS / UTRs
+                    if ($cur_is_mender && $dropped_tx{$cur_id}) {
+                        my $drop = $dropped_tx{$cur_id};
+                        my @kept;
+                        for my $line (@cur_block) {
+                            my @f = split /\t/, $line;
+                            my ($fid)    = ($f[8] // "") =~ /\bID=([^;]+)/;
+                            my ($parent) = ($f[8] // "") =~ /\bParent=([^;]+)/;
+                            if (($f[2] // "") eq "mRNA" && defined $fid && $drop->{$fid}) { $n_tx_dropped++; next }
+                            next if defined $parent && $drop->{$parent};
+                            push @kept, $line;
+                        }
+                        @cur_block = @kept;
+                        $cur_block[0] .= $dropped_attrs{$cur_id};
+                    }
                     for my $line (@cur_block) { print $out "$line\n" }
                 }
                 @cur_block = ();
@@ -1055,6 +1104,8 @@ if ($run_steps{9}) {
         printf "  FAIL merges replaced with source genes:   %d\n", $n_fail_excl;
         printf "  REVIEW merges replaced with source genes: %d\n", $n_review_excl
             if $tv_final_incl_review =~ /^no$/i;
+        printf "  Transcripts left out of PASS genes (dropped in step 8): %d\n", $n_tx_dropped
+            if $n_tx_dropped;
         printf "  REVIEW merges retained (PASS-equivalent): %d\n",
             (count_review(\%transl_attrs) - $n_review_excl)
             if %transl_attrs;
@@ -1154,6 +1205,8 @@ if ($run_steps{10}) {
     $r->("[diamond]");
     $r->("  threads:                    $threads");
     $r->("  evalue:                     $evalue");
+    $r->("  max_target_seqs:            $max_target_seqs");
+    $r->("  sensitivity:                " . ($dmnd_sensitivity ne "" ? $dmnd_sensitivity : "DIAMOND default"));
     $r->("");
     $r->("[merge_filters]");
     $r->("  skip_flags:                 $skip_flags");

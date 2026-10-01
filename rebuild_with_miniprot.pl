@@ -30,7 +30,9 @@ use Getopt::Long;
 ##   candidate is used. A distant reference aligned to the genome makes spurious
 ##   frameshifts; a closer one of the same family often aligns cleanly:
 ##     SUPPORTED     protein coverage >= --min_prot_cov, no frameshift (fs:i:0),
-##                   no in-frame stop (st:i:0), and its CDS overlap every source gene
+##                   no in-frame stop (st:i:0), on the merged gene's strand, and its CDS
+##                   overlaps the CDS of every source gene (any of its transcripts; the
+##                   gene's span when its CDS is unknown)
 ##     NOT_SUPPORTED otherwise (the reason is recorded)
 ##   SUPPORTED:     the gene's transcripts are replaced by the miniprot model: one
 ##                  mRNA, phases from miniprot; gene span = model. miniprot gives the CDS
@@ -64,6 +66,8 @@ use Getopt::Long;
 ## Report (--report, one row per merged gene): rebuild_ref is the reference the model
 ## was rebuilt from (SUPPORTED), or the best-ranked candidate whose alignment is
 ## reported (NOT_SUPPORTED); rebuild_ref_desc is its description from --ref_fa.
+## A miniprot or samtools run that fails (non-zero exit) stops the script: a crash is not
+## reported as no_alignment.
 ##
 ## Usage:
 ##   perl rebuild_with_miniprot.pl --merged_gff merges.gff --removed_gff removed.gff \
@@ -287,6 +291,7 @@ sub source_utr {
 sub genome_bases {
     my ($chr, $start, $end, $strand) = @_;
     my @lines = `$samtools_bin faidx $genome_fa '$chr:$start-$end'`;
+    die "samtools faidx $genome_fa $chr:$start-$end failed (exit " . ($? >> 8) . ")\n" if $? != 0;
     shift @lines;
     chomp @lines;
     my $seq = uc join("", @lines);
@@ -311,14 +316,25 @@ sub set_phases {
 # Align one reference protein to the region and judge the Rank=1 alignment.
 # Returns { ref, result, reason, prot_len, prot_cov, identity, positive, fs, st, gcds, covered, stop }.
 sub try_reference {
-    my ($g, $ref, $region_fa, $r_start) = @_;
+    my ($g, $ref, $region_fa, $r_start, $region) = @_;
     my %try = (ref => $ref, prot_len => length $ref_seq{$ref});
     my $prot_fa = "$scratch/mp_prot.$$.fa";
     open my $pf, ">", $prot_fa or die "cant write $prot_fa: $!\n";
     print $pf ">$ref\n$ref_seq{$ref}\n";
     close $pf;
-    my @out = `$miniprot_bin --gff -t$threads $region_fa $prot_fa 2>/dev/null`;
+    my $err_file = "$scratch/mp_err.$$.txt";
+    my @out = `$miniprot_bin --gff -t$threads $region_fa $prot_fa 2>$err_file`;
+    my $status = $?;
     unlink $prot_fa;
+    if ($status != 0) {
+        # a failed run (not found, killed, out of memory) is not "no alignment"
+        my $message = "";
+        if (open my $ef, "<", $err_file) { local $/; $message = <$ef> // ""; close $ef }
+        $message =~ s/\s+$//;
+        die "miniprot failed on $ref vs $region (exit " . ($status >> 8) . ", signal " . ($status & 127) . ")"
+            . ($message ne "" ? ":\n$message" : "") . "\n";
+    }
+    unlink $err_file;
 
     # the Rank=1 alignment: its PAF line (frameshifts, stops), mRNA and CDS lines
     my ($paf, $mrna, @cds, $mp_id);
@@ -351,15 +367,28 @@ sub try_reference {
     for my $c (@cds) { push @gcds, [ $c->[3] + $shift, $c->[4] + $shift, $c->[6], $c->[7] ] }
     $try{gcds} = \@gcds;
 
-    # every source gene must be overlapped by the model's CDS
+    # the alignment must be on the merged gene's strand
+    my $wrong_strand = $mrna->[6] ne $g->{strand} ? 1 : 0;
+
+    # every source gene must share coding sequence with the model: the model's CDS overlaps
+    # a CDS segment of one of the source's transcripts (the source's span when its CDS is
+    # unknown). An exon placed in a source's intron or UTR does not cover it.
     my @sources = @{ $g->{sources} };
     my ($covered, $n_known) = (0, 0);
     for my $sg (@sources) {
         my $span = $source_span{$sg} or next;
         $n_known++;
+        my @segments;
+        for my $source_tx (@{ $source_txs{$sg} // [] }) { push @segments, @{ $source_tx->{cds} } }
+        @segments = ($span) unless @segments;
+        my $shares = 0;
         for my $c (@gcds) {
-            if ($c->[0] <= $span->[1] && $c->[1] >= $span->[0]) { $covered++; last }
+            for my $segment (@segments) {
+                if ($c->[0] <= $segment->[1] && $c->[1] >= $segment->[0]) { $shares = 1; last }
+            }
+            last if $shares;
         }
+        $covered++ if $shares;
     }
     $try{covered} = $covered;
 
@@ -367,6 +396,7 @@ sub try_reference {
     push @why, sprintf("protein_cov_%.2f", $try{prot_cov}) if $try{prot_cov} < $min_prot_cov;
     push @why, "frameshift" if $try{fs} > 0;
     push @why, "inframe_stop" if $try{st} > 0;
+    push @why, "opposite_strand" if $wrong_strand;
     push @why, "covers_${covered}_of_" . scalar(@sources) . "_sources" if $n_known == @sources && $covered < @sources;
     push @why, "source_spans_unknown" if $n_known < @sources;
     @try{qw(result reason)} = @why ? ("NOT_SUPPORTED", join(",", @why)) : ("SUPPORTED", ".");
@@ -407,7 +437,7 @@ for my $item (@order) {
     # candidates in rank order; the first SUPPORTED one is used, else the best-ranked is reported
     my ($chosen, $first, $rank, $tried) = (undef, undef, 0, 0);
     for my $i (0 .. $#refs) {
-        my $try = try_reference($g, $refs[$i], $region_fa, $r_start);
+        my $try = try_reference($g, $refs[$i], $region_fa, $r_start, $region);
         $tried++;
         $first //= $try;
         if ($try->{result} eq "SUPPORTED") { ($chosen, $rank) = ($try, $i + 1); last }

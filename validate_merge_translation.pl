@@ -64,7 +64,7 @@ use warnings;
 
 use Getopt::Long;
 use File::Path qw(make_path);
-use List::Util qw(max min sum);
+use Cwd qw(abs_path);
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -194,24 +194,8 @@ sub parse_attrs {
     return %attrs;
 }
 
-# ---------------------------------------------------------------------------
-# Helper: map unaligned aa position (1-based) to alignment column index
-# ---------------------------------------------------------------------------
 # DIAMOND hits by bitscore, highest first (a named comparator: sort passes the two in @_)
 sub by_bitscore_desc($$) { my ($left, $right) = @_; return $right->{bitscore} <=> $left->{bitscore} }
-
-sub unaligned_to_col {
-    my ($seq, $target) = @_;
-    my $count = 0;
-    for my $i (0 .. length($seq) - 1) {
-        my $c = substr($seq, $i, 1);
-        unless ($c eq '-' || $c eq '.') {
-            $count++;
-            return $i if $count == $target;
-        }
-    }
-    return length($seq) - 1;  # fallback: last column
-}
 
 # ---------------------------------------------------------------------------
 # STEP A: Parse the merged GFF
@@ -317,8 +301,9 @@ for my $tid (@$mrgd_prot_order) {
     next unless defined $gid && exists $merge_info{$gid};
 
     my $raw = $mrgd_prot_ref->{$tid};
-    # gffread emits either '*' or '.' for a stop codon depending on version/
-    # invocation (see the tr/./X/ cleanup below) -- match both here too.
+    # gffread -y writes a stop codon as '.' ('*' with -S) and a codon holding an N as 'X'
+    # (checked with gffread 0.12.7), so '.' and '*' are both stops and an assembly gap in
+    # the CDS is not one.
     (my $seq = $raw) =~ s/[*.]$//;  # strip terminal stop
 
     # detect internal stops
@@ -360,9 +345,7 @@ printf "  With internal stops:       %d\n", $n_internal_stop;
 
 # Write a clean per-gene FASTA for diamond:
 #   - one sequence per merged gene (representative)
-#   - internal stops (*) removed
-#   - unknown AA (.) replaced with X  (gffread emits . for N-containing codons;
-#     diamond rejects . but accepts X)
+#   - internal stops ('*' removed, '.' written as X: diamond rejects '.')
 #   - header is the gene ID so diamond hits come back keyed by gene ID directly
 #   - a gene with several transcripts (a multi-isoform merge without the miniprot
 #     rebuild): its other stop-free transcripts too, as "tx:<transcript id>"
@@ -389,12 +372,30 @@ my $diamond_query_fa = "$scratch_dir/merged_proteins_clean.fa";
 # ---------------------------------------------------------------------------
 print "\nSTEP E: Diamond database...\n";
 
-unless (defined $diamond_db) {
-    $diamond_db = "$scratch_dir/ref.dmnd";
+# A database this script builds (no --diamond_db) records which ref_fa it came from (path,
+# size, modification time) and is rebuilt when --ref_fa is another file or has changed: a
+# database left in the scratch directory by an earlier run was used whatever --ref_fa said.
+my $own_db = defined $diamond_db ? 0 : 1;
+$diamond_db = "$scratch_dir/ref.dmnd" if $own_db;
+my $db_source_file = "$diamond_db.source";
+my $ref_signature  = join("\t", abs_path($ref_fa), -s $ref_fa, (stat $ref_fa)[9]);
+my $db_is_current  = (-f $diamond_db || -f "${diamond_db}.dmnd") ? 1 : 0;
+if ($own_db && $db_is_current) {
+    my $recorded = "";
+    if (open my $sfh, "<", $db_source_file) { $recorded = <$sfh> // ""; chomp $recorded; close $sfh }
+    if ($recorded ne $ref_signature) {
+        print "  $diamond_db was not built from this ref_fa (or ref_fa changed): rebuilding\n";
+        $db_is_current = 0;
+    }
 }
-unless (-f $diamond_db || -f "${diamond_db}.dmnd") {
+unless ($db_is_current) {
     run_cmd("$diamond_bin makedb --in $ref_fa --db $diamond_db --quiet",
             "Build diamond database from ref_fa");
+    if ($own_db) {
+        open my $sfh, ">", $db_source_file or die "Cannot write $db_source_file: $!\n";
+        print $sfh "$ref_signature\n";
+        close $sfh;
+    }
 }
 print "  Diamond db: $diamond_db\n";
 
@@ -516,7 +517,7 @@ if (defined $merge_table && -f $merge_table) {
     my @cols = split /\t/, $hdr;
     my %ci;
     for my $i (0 .. $#cols) { $ci{ $cols[$i] } = $i }
-    my $c_mid  = $ci{merge_id} // $ci{merge_id};
+    my $c_mid  = $ci{merge_id};
     my $c_flag = $ci{flag};
     while (my $line = <$mfh>) {
         chomp $line;

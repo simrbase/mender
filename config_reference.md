@@ -34,6 +34,8 @@ section. Copy `mender.cfg.example` to a project-specific name before editing.
 |-----|-----------------|---------|-------|
 | `threads` | Number of threads for diamond blastp | `4` | — |
 | `evalue` | E-value cutoff for diamond blastp | `1e-20` | Only hits with evalue ≤ this value are kept |
+| `max_target_seqs` | Hits kept per query protein in diamond blastp | `25` | DIAMOND's own default. Raise it when the reference set has several isoforms per gene |
+| `sensitivity` | DIAMOND sensitivity mode | blank | blank = DIAMOND's default; or `fast`, `mid-sensitive`, `sensitive`, `more-sensitive`, `very-sensitive`, `ultra-sensitive` |
 
 ---
 

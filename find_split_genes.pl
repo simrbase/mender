@@ -1477,6 +1477,7 @@ my $merge_id   = 1;
 my $n_trimmed  = 0;
 my $n_split    = 0;
 my $n_overlap  = 0;
+my $n_no_pair  = 0;   # pieces left with no tiling pair of their own after trimming / splitting
 
 # chains in genome order of their first gene
 for my $chain (@chains) {
@@ -1518,15 +1519,17 @@ for my $chain (sort by_chain_position @chains) {
             push @piece_pairs, $pair if $in_piece{ $pair->{g1} } && $in_piece{ $pair->{g2} };
         }
 
-        my @pairs_by_pct = sort by_tiling_pct_descending (@piece_pairs ? @piece_pairs : @{ $chain->{pairs} });
+        # A piece whose genes share no tiling pair has no evidence of its own (its genes were
+        # joined through a gene that was trimmed off): not a merge candidate. (It was written
+        # with the tiling reference, coverage and gap of a pair outside the piece.)
+        unless (@piece_pairs) { $n_no_pair++; next }
+
+        my @pairs_by_pct = sort by_tiling_pct_descending @piece_pairs;
         my $best_pair  = $pairs_by_pct[0];
         my $tiling_ref = $best_pair->{tiling_ref};
 
-        my $max_tiling = $best_pair->{num_tiling};
-        if (@piece_pairs) {
-            my @by_tiling = sort by_num_tiling_descending @piece_pairs;
-            $max_tiling = $by_tiling[0]{num_tiling};
-        }
+        my @by_tiling  = sort by_num_tiling_descending @piece_pairs;
+        my $max_tiling = $by_tiling[0]{num_tiling};
 
         my $gene_list  = join(",", @ordered);
         my (@coords, @descs, @evals);
@@ -1595,3 +1598,4 @@ print STDERR "Chains trimmed:       ", $n_trimmed,              "\n";
 print STDERR "Chains split:         ", $n_split,                "\n";
 print STDERR "Merge rows written:   ", $merge_id - 1,           "\n";
 print STDERR "PIECES_OVERLAP rows:  ", $n_overlap,              "\n";
+print STDERR "Pieces without a tiling pair of their own (not written): $n_no_pair\n";
