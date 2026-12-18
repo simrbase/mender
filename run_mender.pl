@@ -863,6 +863,8 @@ if ($run_steps{6}) {
               . " --removed_gff $removed_gff --out $output_gff --report $run_dir/extend.tsv --log $log_file"
               . " --min_qcov $ext_min_qcov --max_ref_cov $ext_max_ref_cov --flank $ext_flank --max_refs $ext_max_refs"
               . " --min_prot_cov $ext_min_prot_cov --min_in_frame $ext_min_in_frame --threads $threads --scratch $run_workdir"
+              . " --exclude_ref_desc '$mp_exclude_desc' --min_species $mp_min_species"
+              . ($mp_ref_species ne "" ? " --ref_species $mp_ref_species" : "")
               . " --miniprot_bin $miniprot_bin --samtools_bin $samtools_bin",
               "Extend fragment genes with miniprot");
     }

@@ -566,12 +566,16 @@ max_refs = 10
 ## The best hit is judged per source because the best hit overall is often an ORF of the
 ## gene's own fragmented transcript, as short as the gene. SUPPORTED (as in [miniprot]) models
 ## replace the gene. A same-strand gene whose CDS the new model overlaps is absorbed only if it
-## hits the same reference protein, or has no DIAMOND hit at all and >= min_in_frame of its CDS
-## is read in frame by the new model; any other overlap rejects the extension. Extended genes
+## hits the same reference protein or has no DIAMOND hit at all, AND the new model contains it:
+## >= min_in_frame of its CDS read in frame and not longer than the new model. Any other overlap
+## rejects the extension (OVERLAPS_OTHER_GENE[:longer_than_model|:not_in_frame]). Extended genes
 ## are Mender genes (merge_id=extend_<n>) validated by step 8 like merges; results in
 ## extend.tsv. Needs run_miniprot = yes.
+## The extended gene keeps its ID with the version raised by one (.1 -> .2); Alias= lists the old
+## ID and the IDs of absorbed genes.
 ## Congeria test (50 lone fragment-shaped genes): 16 of 35 with a bigger gene in the genome
-## extended, 0 of 15 without one.
+## extended, 0 of 15 without one. BRAPUM Helixer (2026-12-18): 279 of 1,218 candidates extended,
+## step 8: 167 PASS, 100 REVIEW, 12 FAIL.
 
 ## run_extend: yes/no. Default: no.
 run_extend = no

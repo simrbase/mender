@@ -30,10 +30,11 @@ use Cwd qw(abs_path);
 ## --min_prot_cov, no frameshift, no in-frame stop, the model overlaps the gene). A SUPPORTED
 ## model replaces the gene. Every other gene on the same strand whose CDS the new model's CDS
 ## overlaps is absorbed -- but only if that gene has a DIAMOND hit to the same reference protein
-## (a piece of the same gene), or has no DIAMOND hit to anything (no sign it is a gene of its own)
-## and the new model reads >= --min_in_frame (0.5) of its CDS in the same frame. A model running into
-## any other gene -- one with hits of its own, e.g. its own full-length Trinity ORF -- is rejected
-## (OVERLAPS_OTHER_GENE), so a real neighbouring gene is never swallowed. Genes on the other
+## (a piece of the same gene) or no DIAMOND hit to anything (no sign it is a gene of its own), AND
+## the new model contains it: reads >= --min_in_frame (0.5) of its CDS in the same frame and is not
+## shorter than it. A model running into any other gene -- one with hits to another reference, or
+## one it does not contain (OVERLAPS_OTHER_GENE:<gene>[:longer_than_model|:not_in_frame]) -- is
+## rejected, so a real or better neighbouring gene is never swallowed. Genes on the other
 ## strand are not touched. Candidates are taken in gene-id order; one absorbed by an earlier
 ## extension is not extended again.
 ##
@@ -42,6 +43,16 @@ use Cwd qw(abs_path);
 ## --removed_gff (so step 8 restores them when an extension FAILs), --report (one row per
 ## candidate), and one line per extension appended to --log ("extend_<n> ...", counted by the
 ## step 6 gene-count check).
+##
+## IDs: an extended gene is the same gene with a better model, so it keeps its ID with the
+## version raised by one (BRAPUM1g000146000.1 -> BRAPUM1g000146000.2; an ID with no version gets
+## .2; a version already in the annotation is skipped). Its first transcript's ID is raised the
+## same way. Alias= on the gene lists the old ID and every absorbed gene's ID; Alias= on the
+## transcript its old ID, so a search by an old ID still finds the gene.
+##
+## The rebuild uses the same false-join guards as merges: --exclude_ref_desc, --min_species and
+## --ref_species are passed to rebuild_with_miniprot.pl (run_mender.pl gives the [miniprot] values),
+## and step 8's review_species applies to extended genes too.
 ##
 ## Usage:
 ##   perl extend_genes.pl --annotation merges.gff --diamond diamond.out --ref_fa ref.fa \
@@ -62,6 +73,10 @@ my $scratch      = ".";
 my $miniprot_bin = "miniprot";
 my $samtools_bin = "samtools";
 my $perl_bin     = "perl";
+# passed to rebuild_with_miniprot.pl unchanged (see its header): the same false-join guards as merges
+my $exclude_ref_desc = "readthrough|novel protein";
+my $min_species      = 1;
+my $ref_species;
 GetOptions(
     "annotation=s"   => \$annotation,
     "diamond=s"      => \$diamond,
@@ -83,6 +98,9 @@ GetOptions(
     "miniprot_bin=s" => \$miniprot_bin,
     "samtools_bin=s" => \$samtools_bin,
     "perl_bin=s"     => \$perl_bin,
+    "exclude_ref_desc=s" => \$exclude_ref_desc,
+    "min_species=i"      => \$min_species,
+    "ref_species=s"      => \$ref_species,
 ) or die "Error in options\n";
 for my $required ([annotation => $annotation], [diamond => $diamond], [ref_fa => $ref_fa], [genome_fa => $genome_fa],
                   [removed_gff => $removed_gff], [out => $out_gff], [report => $report]) {
@@ -195,7 +213,22 @@ printf STDERR "extend: %d candidate genes (best hit covers >= %s%% of the gene, 
 # ---------------------------------------------------------------- the one-piece "merges" for the rebuild
 my $work = "$scratch/extend_work";
 system("mkdir", "-p", $work) == 0 or die "cant make $work\n";
-my (%new_id_of, %extend_id_of);
+my (%new_id_of, %new_tx_of, %extend_id_of);
+# Every ID already in the annotation, so a bumped version never collides with one
+my %id_taken;
+for my $gene (keys %gene_line) { $id_taken{$gene} = 1 }
+for my $tx (keys %gene_of_tx) { $id_taken{$tx} = 1 }
+
+# An extended gene is the same gene with a better model: it keeps its ID with the version
+# raised by one (BRAPUM1g000146000.1 -> .2), as NCBI does for a changed model. An ID with no
+# version gets ".2". The old IDs go into Alias=, so a search by them still finds the gene.
+sub next_version {
+    my ($id) = @_;
+    my ($stem, $version) = $id =~ /^(.*)\.(\d+)$/ ? ($1, $2 + 1) : ($id, 2);
+    $version++ while $id_taken{"$stem.$version"};
+    $id_taken{"$stem.$version"} = 1;
+    return "$stem.$version";
+}
 {
     open my $placeholder, ">", "$work/placeholder.gff" or die "cant write $work/placeholder.gff: $!\n";
     open my $sources,     ">", "$work/sources.gff"     or die "cant write $work/sources.gff: $!\n";
@@ -205,12 +238,13 @@ my (%new_id_of, %extend_id_of);
     my $n = 0;
     for my $gene (@candidates) {
         $n++;
-        my ($new_id, $extend_id) = ("$gene.ext", "extend_$n");
-        ($new_id_of{$gene}, $extend_id_of{$gene}) = ($new_id, $extend_id);
+        my ($new_id, $extend_id) = (next_version($gene), "extend_$n");
+        my $new_tx = defined $first_tx{$gene} ? next_version($first_tx{$gene}) : "$new_id-RA";
+        ($new_id_of{$gene}, $new_tx_of{$gene}, $extend_id_of{$gene}) = ($new_id, $new_tx, $extend_id);
         my @f = split /\t/, $gene_line{$gene};
         $f[1] = "Mender";   # the rebuild takes only Mender gene lines
         print $placeholder join("\t", @f[0 .. 7], "ID=$new_id;Name=$new_id;merge_id=$extend_id;merged_from=$gene"), "\n";
-        print $placeholder join("\t", @f[0, 1], "mRNA", @f[3 .. 7], "ID=$new_id-RA;Parent=$new_id"), "\n";
+        print $placeholder join("\t", @f[0, 1], "mRNA", @f[3 .. 7], "ID=$new_tx;Parent=$new_id"), "\n";
         print $sources "$gene_line{$gene}\n";
         for my $line (@{ $gene_block{$gene} }) { print $sources "$line\n" }
         print $table join("\t", $extend_id, $gene, join(",", @{ $candidate{$gene}{refs} })), "\n";
@@ -224,7 +258,9 @@ if (@candidates) {
                    "--merge_table", "$work/table.tsv", "--ref_fa", $ref_fa, "--genome_fa", $genome_fa,
                    "--out", "$work/rebuilt.gff", "--report", "$work/rebuilt.tsv", "--scratch", $work,
                    "--flank", $flank, "--min_prot_cov", $min_prot_cov, "--max_refs", $max_refs, "--threads", $threads,
-                   "--miniprot_bin", $miniprot_bin, "--samtools_bin", $samtools_bin);
+                   "--miniprot_bin", $miniprot_bin, "--samtools_bin", $samtools_bin,
+                   "--exclude_ref_desc", $exclude_ref_desc, "--min_species", $min_species,
+                   (defined $ref_species ? ("--ref_species", $ref_species) : ()));
     system(@command) == 0 or die "rebuild_with_miniprot.pl failed: @command\n";
 }
 
@@ -285,13 +321,24 @@ sub codon_positions {
     return \%codon_position;
 }
 
+# total CDS bases of one transcript
+sub cds_length {
+    my ($segments) = @_;
+    my $total = 0;
+    for my $segment (@$segments) { $total += $segment->[1] - $segment->[0] + 1 }
+    return $total;
+}
+
 # fraction of a neighbour's CDS the new model reads in the same frame
 sub in_frame_fraction {
     my ($new_segments, $other_segments, $strand) = @_;
     my $new = codon_positions($new_segments, $strand);
     my $other = codon_positions($other_segments, $strand);
     return 0 unless %$other;
-    my $in_frame = grep { my $base = $_; defined $new->{$base} && $new->{$base} == $other->{$base} } keys %$other;
+    my $in_frame = 0;
+    for my $base (keys %$other) {
+        $in_frame++ if defined $new->{$base} && $new->{$base} == $other->{$base};
+    }
     return $in_frame / scalar(keys %$other);
 }
 
@@ -329,15 +376,23 @@ for my $gene (@candidates) {
             $blocked = "OVERLAPS_MERGED_GENE:$other";
         } elsif ($extended{$other} || $absorbed_by{$other}) {
             $blocked = "OVERLAPS_EXTENDED_GENE:$other";
-        } elsif ($other_refs->{ $row->{rebuild_ref} }) {
-            push @absorb, $other;   # a piece of the same gene: it hits the same reference protein
-            next;
-        } elsif (!%$other_refs
-                 && in_frame_fraction($rebuilt_cds{$new_id}, $first_tx_cds{$other} // [], $gene_strand{$gene}) >= $min_in_frame) {
-            push @absorb, $other;   # no hit to anything (no sign it is a gene of its own), and read in frame by the new model
-            next;
+        } elsif ($other_refs->{ $row->{rebuild_ref} } || !%$other_refs) {
+            # a piece of the same gene (hits the same reference) or no sign of a gene of its own (no hit):
+            # absorb only if the new model contains it -- reads >= --min_in_frame of its CDS in frame
+            # and is not shorter than it. Otherwise a short fragment's model would replace a longer,
+            # better neighbour (BRAPUM: a 1,578 aa model swallowed a complete 4,058 aa STARD9).
+            my $new_cds_length = cds_length($rebuilt_cds{$new_id} // []);
+            my $other_cds_length = cds_length($first_tx_cds{$other} // []);
+            if ($other_cds_length > $new_cds_length) {
+                $blocked = "OVERLAPS_OTHER_GENE:$other:longer_than_model";
+            } elsif (in_frame_fraction($rebuilt_cds{$new_id} // [], $first_tx_cds{$other} // [], $gene_strand{$gene}) < $min_in_frame) {
+                $blocked = "OVERLAPS_OTHER_GENE:$other:not_in_frame";
+            } else {
+                push @absorb, $other;
+                next;
+            }
         } else {
-            $blocked = "OVERLAPS_OTHER_GENE:$other";
+            $blocked = "OVERLAPS_OTHER_GENE:$other";   # hits a different reference: a gene of its own
         }
         last;
     }
@@ -363,8 +418,16 @@ for my $item (@items) {
         my $from = join(",", $gene, @$absorb);
         $f[8] =~ s/merged_from=[^;]+/merged_from=$from/;
         $f[8] .= ";extended_from=$gene" . (@$absorb ? ";absorbed=" . join(",", @$absorb) : "");
+        # the old gene ID and every absorbed gene's ID stay searchable
+        $f[8] .= ";Alias=$from";
         print $out join("\t", @f), "\n";
-        for my $line (@{ $rebuilt_block{$new_id} }) { print $out "$line\n" }
+        for my $line (@{ $rebuilt_block{$new_id} }) {
+            # the transcript keeps its old ID as an alias too
+            if (defined $first_tx{$gene} && $line =~ /\tmRNA\t/ && $line =~ /ID=\Q$new_tx_of{$gene}\E(;|$)/) {
+                $line .= ";Alias=$first_tx{$gene}";
+            }
+            print $out "$line\n";
+        }
         next;
     }
     print $out "$gene_line{$gene}\n";
@@ -396,7 +459,9 @@ my @report_columns = qw(extend_id gene new_gene_id protein shape_ref gene_cov_pc
 open my $rep, ">", $report or die "cant write $report: $!\n";
 print $rep join("\t", @report_columns), "\n";
 for my $gene (@candidates) {
-    print $rep join("\t", map { my $column = $_; $result{$gene}{$column} } @report_columns), "\n";
+    my @values;
+    for my $column (@report_columns) { push @values, $result{$gene}{$column} }
+    print $rep join("\t", @values), "\n";
 }
 close $rep;
 my %count;
