@@ -85,6 +85,7 @@ section. Copy `mender.cfg.example` to a project-specific name before editing.
 | `run_translation_validation` | Run `validate_merge_translation.pl` (step 8) | `yes` | yes / no. Skip when `genome_fa` is unavailable or for a quick run |
 | `min_merged_cov` | Minimum fraction of merged protein covered by best reference hit | `0.80` | The check that separates true from false merges (Congeria negative control: 0.80 kept 89/93 real merges, 12/100 deliberately false ones) |
 | `min_ref_cov` | Minimum fraction of best reference protein covered by merged protein | `0.50` | Below it the merge is REVIEW |
+| `review_species` | Reference species that must support a PASS merge | `2` | Fewer: REVIEW with `FEW_SPECIES:<species>`; kept in the gene set, left out of pass.gff3. `1` = off |
 
 The MSA junction scoring keys (`min_junction_score`, `no_msa`, `aligner`, `w_conservation`, `w_continuity`, `w_gap`, `min_msa_refs`, `max_msa_refs`, `keep_msa`, `swissprot_fa`, `swissprot_db`, and `mafft_bin`/`kalign_bin` in `[paths]`) were removed on 2026-09-28: in a negative control of 100 deliberately false merges every one scored GOOD_MSA (junction scores 0.59–1.00, the same range as real merges). They are ignored with a warning.
 | `final_gff_include_review` | Include REVIEW merges in the final `validated.gff` | `yes` | yes / no. `yes` keeps REVIEW merges; `no` replaces them with source genes |

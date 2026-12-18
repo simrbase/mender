@@ -687,7 +687,7 @@ Columns 1–19 are identical to `merge_candidates.txt`. Three columns are added:
 |-------|---------|
 | `PASS` | No fail reason; reference coverage thresholds met |
 | `FAIL` | At least one fail reason; source genes are restored in `validated.gff` |
-| `REVIEW` | No fail reason, but the merged protein covers < `min_ref_cov` of its reference |
+| `REVIEW` | No fail reason, but the merged protein covers < `min_ref_cov` of its reference, or its rebuild is supported by fewer than `review_species` reference species (`FEW_SPECIES:<species>`) |
 
 ---
 

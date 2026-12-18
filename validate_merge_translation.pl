@@ -48,6 +48,9 @@ use warnings;
 ##   --scratch DIR        Directory for intermediate/scratch files (default: same as --out)
 ##   --min_merged_cov F   Min merged protein coverage by best ref hit (default: 0.80)
 ##   --min_ref_cov F      Min ref protein coverage by merged protein (default: 0.50)
+##   --review_species N   A PASS merge supported by fewer than N reference species
+##                        (support_species, from rebuild_with_miniprot.pl) becomes REVIEW
+##                        with reason FEW_SPECIES:<species> (default: 2; 1 = off)
 ##   --gffread_bin PATH   Path to gffread (default: gffread in PATH)
 ##   --diamond_bin PATH   Path to diamond (default: diamond in PATH)
 ##
@@ -57,7 +60,9 @@ use warnings;
 ##                                  best_ref_hit = the best DIAMOND hit of the merged protein
 ##   <out>/pass.gff3                Merged genes that PASS all checks
 ##   <out>/fail.gff3                Merged genes that FAIL (clear evidence of bad merge)
-##   <out>/review.gff3              Merged genes that need REVIEW (borderline)
+##   <out>/review.gff3              Merged genes that need REVIEW (borderline);
+##                                  fail_reasons holds FEW_SPECIES:<sp> when REVIEW
+##                                  comes from --review_species
 ##   <out>/pass_proteins.fa         Translated proteins for PASS merges
 ##
 ## Note: <out> is used as a directory name, not a filename prefix.
@@ -79,6 +84,7 @@ my $threads        = 4;
 my $evalue         = "1e-10";
 my $min_merged_cov = 0.80;
 my $min_ref_cov    = 0.50;
+my $review_species = 2;      # PASS needs this many supporting reference species, else REVIEW
 my $gffread_bin    = "gffread";
 my $diamond_bin    = "diamond";
 my $scratch        = undef;   # directory for intermediate/scratch files
@@ -94,6 +100,7 @@ GetOptions(
     "evalue=s"          => \$evalue,
     "min_merged_cov=f"  => \$min_merged_cov,
     "min_ref_cov=f"     => \$min_ref_cov,
+    "review_species=i"  => \$review_species,
     "gffread_bin=s"     => \$gffread_bin,
     "diamond_bin=s"     => \$diamond_bin,
     "scratch=s"         => \$scratch,
@@ -103,6 +110,7 @@ die "ERROR: --merged_gff is required\n" unless defined $merged_gff;
 die "ERROR: --genome_fa is required\n"  unless defined $genome_fa;
 die "ERROR: --ref_fa is required\n"     unless defined $ref_fa;
 die "ERROR: --out is required\n"        unless defined $out;
+die "ERROR: --review_species must be at least 1\n" if $review_species < 1;
 
 for my $pair ([$merged_gff, "merged_gff"], [$genome_fa,  "genome_fa"],  [$ref_fa,   "ref_fa"]) {
     die "ERROR: --$pair->[1] file not found: $pair->[0]\n" unless -f $pair->[0];
@@ -253,6 +261,8 @@ my @gff_header_lines;    # ##pragma and comment lines before first gene block
                     miniprot     => $attrs{miniprot_support} // "",   # rebuild_with_miniprot.pl: SUPPORTED | NOT_SUPPORTED:<reason>
                     rebuild_ref  => $attrs{miniprot_ref} // ".",      # rebuild_with_miniprot.pl: reference the model was built from
                     evidence     => $attrs{rebuild_evidence} // ".",  # own_transcript | protein (rebuilt models)
+                    # rebuild_with_miniprot.pl: reference species whose protein supports the merge
+                    support_species => $attrs{support_species} // "",
                 };
             }
         } elsif (defined $cur_gene_id) {
@@ -583,6 +593,20 @@ for my $gid (keys %merge_info) {
         $result = "PASS";
     } else {
         $result = "REVIEW";
+    }
+
+    # A merge whose rebuild is supported by one reference species only may follow a fused
+    # or readthrough protein in that species (BRAPUM vs held-out chicken: 14 of 16 false
+    # joins had one species, as did 99 of 771 confirmed ones). Keep it, but as REVIEW, so
+    # naming and other strict uses can leave it out. Runs without support_species (no
+    # miniprot rebuild, or an older rebuild) are not affected.
+    my @species;
+    for my $sp (split /,/, $merge_info{$gid}{support_species}) {
+        push @species, $sp if length $sp;
+    }
+    if ($result eq "PASS" && @species && @species < $review_species) {
+        $result = "REVIEW";
+        push @fail_reasons, "FEW_SPECIES:" . join("+", @species);
     }
 
     $results{$gid} = {

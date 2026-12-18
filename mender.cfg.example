@@ -438,6 +438,15 @@ min_merged_cov = 0.80
 ## below it the merge is REVIEW. Default: 0.50.
 min_ref_cov = 0.50
 
+## review_species: a merge that would PASS but whose miniprot rebuild is supported
+## by fewer than this many reference species (support_species; see [miniprot]
+## min_species) becomes REVIEW, reason FEW_SPECIES:<species>. It stays in the
+## gene set (final_gff_include_review) but is not in pass.gff3. One species can
+## carry a fused/readthrough protein: BRAPUM Helixer vs held-out chicken, 14 of 16
+## false joins had one species, as did 99 of 771 confirmed joins. 1 = off.
+## Needs a reference set of 2 or more species. Default: 2.
+review_species = 2
+
 ## (The MSA junction scoring -- min_junction_score, no_msa, aligner, w_*,
 ## min_msa_refs, max_msa_refs, keep_msa, swissprot_fa, swissprot_db -- was
 ## removed: it did not separate false merges from real ones. Those keys are

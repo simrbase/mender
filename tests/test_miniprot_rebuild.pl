@@ -331,6 +331,34 @@ if (system("which gffread > /dev/null 2>&1") == 0 && system("which diamond > /de
         'S1: the gene PASSes and keeps only the good transcript (A-RA+B-RA)', join(' | ', $gene_line // 'no PASS gene', @mrna));
   check(defined $gene_line && $gene_line =~ /dropped_transcripts_low_cov=\S*/ && $gene_line !~ /dropped_transcripts_internal_stop/,
         'S1: the unrelated-ORF transcript is dropped for low coverage (dropped_transcripts_low_cov=)', $gene_line);
+
+  # V1/V2: the same PASS gene, tagged as supported by one reference species
+  open my $in8, '<', "$dir/merged_iso8.gff" or die "merged_iso8.gff: $!";
+  open my $out8, '>', "$dir/merged_iso8_onesp.gff" or die "merged_iso8_onesp.gff: $!";
+  while (my $line = <$in8>) {
+    my @f = split /\t/, $line;
+    if (@f >= 9 && $f[2] eq 'gene' && $f[8] =~ /merge_id=merge_1;/) { $line =~ s/\n$/;support_species=REFP\n/ }
+    print {$out8} $line;
+  }
+  close $in8; close $out8;
+  my $result_of = sub {   # overall_result and fail_reasons of merge_1 in a step-8 report
+    my ($report) = @_;
+    open my $rf, '<', $report or return ('', '');
+    my $head = <$rf>; chomp $head; my @cols = split /\t/, $head; my %at;
+    for my $i (0 .. $#cols) { $at{ $cols[$i] } = $i }
+    while (my $row = <$rf>) { chomp $row; my @f = split /\t/, $row;
+      return ($f[ $at{overall_result} ], $f[ $at{fail_reasons} ]) if $f[ $at{merge_id} ] eq 'merge_1' }
+    return ('', '');
+  };
+  system("perl $bin/validate_merge_translation.pl --merged_gff $dir/merged_iso8_onesp.gff --genome_fa $dir/genome.fa "
+       . "--ref_fa $dir/ref.fa --out $dir/val8v1 > $dir/val8v1.log 2>&1");
+  my ($v1, $v1why) = $result_of->("$dir/val8v1/report.tsv");
+  check($v1 eq 'REVIEW' && $v1why eq 'FEW_SPECIES:REFP',
+        'V1: one supporting species -> REVIEW, fail_reasons FEW_SPECIES:REFP (default review_species 2)', "$v1 $v1why");
+  system("perl $bin/validate_merge_translation.pl --merged_gff $dir/merged_iso8_onesp.gff --genome_fa $dir/genome.fa "
+       . "--ref_fa $dir/ref.fa --out $dir/val8v2 --review_species 1 > $dir/val8v2.log 2>&1");
+  my ($v2) = $result_of->("$dir/val8v2/report.tsv");
+  check($v2 eq 'PASS', 'V2: --review_species 1 turns the check off -> PASS', $v2);
 } else {
   print "SKIP S1: gffread / diamond not in PATH\n";
 }

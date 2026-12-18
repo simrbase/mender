@@ -170,6 +170,7 @@ my $run_agat  = cfg("validation", "run_agat", "yes");
 my $run_transl_val  = cfg("validation", "run_translation_validation", "yes");
 my $tv_min_mrgd_cov = cfg("validation", "min_merged_cov",             "0.80");
 my $tv_min_ref_cov  = cfg("validation", "min_ref_cov",                "0.50");
+my $tv_review_species = cfg("validation", "review_species",           "2");
 my $tv_final_incl_review = cfg("validation", "final_gff_include_review", "yes");
 
 # miniprot rebuild of merged genes (step 6): the tiling reference protein aligned
@@ -272,6 +273,8 @@ my $perl_bin     = cfg("paths", "perl_bin",     "") || "perl";
     push @errors, "exclude_ref_desc: must not contain a single quote" if $mp_exclude_desc =~ /'/;
     push @errors, "exclude_ref_desc: not a valid pattern: '$mp_exclude_desc'" unless eval { qr/$mp_exclude_desc/; 1 };
     push @errors, "min_species: must be 1 or more" if $mp_min_species =~ /^\d+$/ && $mp_min_species < 1;
+    push @errors, "review_species: must be a whole number, 1 or more"
+        unless $tv_review_species =~ /^\d+$/ && $tv_review_species >= 1;
     push @errors, "ref_species: file not found: $mp_ref_species" if $mp_ref_species ne "" && !-f $mp_ref_species;
     for my $key (sort keys %numeric) {
         push @errors, "$key: must be numeric, got '$numeric{$key}'"
@@ -946,6 +949,7 @@ if ($run_steps{8}) {
         . " --threads $threads"
         . " --min_merged_cov $tv_min_mrgd_cov"
         . " --min_ref_cov $tv_min_ref_cov"
+        . " --review_species $tv_review_species"
         . " --gffread_bin $gffread_bin"
         . " --diamond_bin $diamond_bin";
 
@@ -1325,6 +1329,7 @@ if ($run_steps{10}) {
     $r->("  run_translation_validation: " . ($run_transl_val =~ /^no$/i ? "no" : "yes"));
     $r->("  min_merged_cov:             $tv_min_mrgd_cov");
     $r->("  min_ref_cov:                $tv_min_ref_cov");
+    $r->("  review_species:             $tv_review_species");
     $r->("");
     $r->("[miniprot]");
     $r->("  run_miniprot:               " . ($run_miniprot =~ /^no$/i ? "no" : "yes"));
