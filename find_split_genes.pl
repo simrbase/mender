@@ -1418,8 +1418,9 @@ sub compute_flags {
     my $chain_start = first_sorted_asc(@starts);
     my $chain_end   = first_sorted_desc(@ends);
     my $chain_span  = $chain_end - $chain_start + 1;
-    if    ($chain_span > $large_span_extreme) { push @flags, "LARGE_SPAN_EXTREME" }
-    elsif ($chain_span > $large_span_warn)    { push @flags, "LARGE_SPAN"         }
+    # 0 turns a flag off (config: large_span_warn / large_span_hard = 0)
+    if    ($large_span_extreme > 0 && $chain_span > $large_span_extreme) { push @flags, "LARGE_SPAN_EXTREME" }
+    elsif ($large_span_warn > 0    && $chain_span > $large_span_warn)    { push @flags, "LARGE_SPAN"         }
 
     # LOW_COV applies to all chain sizes
     push @flags, "LOW_COV" if $tiling_pct < $low_cov_thresh;

@@ -347,7 +347,13 @@ if (system("which gffread > /dev/null 2>&1") == 0 && system("which diamond > /de
   # its CDS segments, the report row, the whole output GFF
   my $run_case = sub { my ($tag, $annotation, $genes, $reference, $extra) = @_;
     write_file("$dir/in_$tag.gff", join("\n", '##gff-version 3', @$annotation) . "\n");
-    write_file("$dir/merges_$tag.txt", $columns . "merge_1\t$genes\tCLEAN\t3\t95\t$reference\n");
+    if ($reference =~ /,/) {
+      my ($first_ref) = split /,/, $reference;
+      write_file("$dir/merges_$tag.txt", join("\t", qw(merge_id genes_in_order flag max_tiling_hits tiling_cov_pct tiling_ref rebuild_candidates)) . "\n"
+                                       . "merge_1\t$genes\tCLEAN\t3\t95\t$first_ref\t$reference\n");
+    } else {
+      write_file("$dir/merges_$tag.txt", $columns . "merge_1\t$genes\tCLEAN\t3\t95\t$reference\n");
+    }
     system("perl $bin/merge_split_genes.pl --genome_fa $dir/genome.fa --removed $dir/removed_$tag.gff $dir/merges_$tag.txt "
          . "$dir/in_$tag.gff $dir/merged_$tag.gff > $dir/merge_$tag.log 2>&1") == 0 or die "merge ($tag) failed: " . `tail -3 $dir/merge_$tag.log`;
     my $st = system("perl $bin/rebuild_with_miniprot.pl --merged_gff $dir/merged_$tag.gff --removed_gff $dir/removed_$tag.gff "
@@ -377,6 +383,30 @@ if (system("which gffread > /dev/null 2>&1") == 0 && system("which diamond > /de
   my @a_long = $g_utr->('chrS', 'A', '+', [[201, 800], [$e0s, $e0e], [$e1s, $e1e - 60]], [[201, 800], [$e0s, $e0e], [$e1s, $e1e - 60]]);
   my ($cut_gene) = $run_case->('cut', [@a_long, @b_lines], 'A,B', 'REFP');
   check(scalar($cut_gene =~ /miniprot_support=NOT_SUPPORTED:[^;]*keeps_0\.33_of_A/), 'R2: a piece keeping under half its CDS in the model fails the merge (keeps_0.33_of_A)', $cut_gene);
+
+  # R2b / R2c: the same piece, measured on the part of it that aligns to the reference (--diamond
+  # gives qstart/qend in columns 7-8). A's protein: 200 residues of upstream sequence no reference
+  # has, then the gene's part. Aligned from residue 201: the model keeps all of that -> SUPPORTED.
+  # Aligned over all of itself (a complete gene): the model keeps a third -> still keeps_0.33_of_A.
+  my $a_aa = int(((800 - 201 + 1) + ($e0e - $e0s + 1) + ($e1e - 60 - $e1s + 1)) / 3);
+  write_file("$dir/hits_junk.tsv",     join("\t", 'A-RA', 'REFP', 99, 1, 0, 0, 201, $a_aa) . "\n" . join("\t", 'B-RA', 'REFP', 99, 1, 0, 0, 1, 100) . "\n");
+  write_file("$dir/hits_complete.tsv", join("\t", 'A-RA', 'REFP', 99, 1, 0, 0, 1,   $a_aa) . "\n" . join("\t", 'B-RA', 'REFP', 99, 1, 0, 0, 1, 100) . "\n");
+  my ($junk_gene) = $run_case->('cut_junk', [@a_long, @b_lines], 'A,B', 'REFP', "--diamond $dir/hits_junk.tsv");
+  check(scalar($junk_gene =~ /miniprot_support=SUPPORTED;/), 'R2b: sequence of a piece that aligns to no reference may be left out (kept part measured on the aligned part)', $junk_gene);
+  my ($whole_gene) = $run_case->('cut_whole', [@a_long, @b_lines], 'A,B', 'REFP', "--diamond $dir/hits_complete.tsv");
+  check(scalar($whole_gene =~ /miniprot_support=NOT_SUPPORTED:[^;]*keeps_0\.33_of_A/), 'R2c: a piece that aligns over all of itself is still not cut down (keeps_0.33_of_A)', $whole_gene);
+
+  # E1: a reference whose description matches --exclude_ref_desc is not tried
+  my ($excl_gene, undef, $excl_row) = $run_case->('excl', [@a_lines, @b_lines], 'A,B', 'REFP', "--exclude_ref_desc 'own protein'");
+  check(scalar($excl_gene =~ /miniprot_support=NOT_SUPPORTED:all_candidates_excluded/) && scalar($excl_row =~ /REFP=excluded_description/),
+        'E1: a readthrough-like reference (description match) is never tried; refs_failed says excluded_description', "$excl_gene | $excl_row");
+
+  # S1 / S2: --min_species. REFP and REFND are two "species" (id letters); both align the gene.
+  my ($one_gene) = $run_case->('one_species', [@a_lines, @b_lines], 'A,B', 'REFP', '--min_species 2');
+  check(scalar($one_gene =~ /miniprot_support=NOT_SUPPORTED:one_species:REFP/), 'S1: one reference species under --min_species 2 -> NOT_SUPPORTED (one_species:REFP)', $one_gene);
+  my ($two_gene) = $run_case->('two_species', [@a_lines, @b_lines], 'A,B', 'REFP,REFND', '--min_species 2');
+  check($two_gene =~ /miniprot_support=SUPPORTED;/ && $two_gene =~ /miniprot_ref=REFP;/ && $two_gene =~ /support_species=REFP,REFND/,
+        'S2: a second species supports it -> SUPPORTED, model from the first, support_species=REFP,REFND', $two_gene);
 
   # R3-R5: a gene between the pieces that the model runs into. A = exon 1, N = exon 2, B = exons 3-4
   my @a_first = $g_utr->('chrS', 'A', '+', [[$e0s, $e0e]], [[$e0s, $e0e]]);
@@ -514,6 +544,27 @@ if (system("which minimap2 > /dev/null 2>&1") == 0) {
   my $log = `cat $dir/rebuild_fail.log`;
   check($st != 0 && $log =~ /miniprot failed on \S+ vs \S+ \(exit 1/,
         'F1: a failing miniprot stops the script with the reference and region named', $log);
+}
+
+# G1: every attribute of every Mender line in every rebuild output is key=value (a ';' inside a
+# value would leave a bare field that gt rejects)
+{
+  my @bad;
+  opendir my $dh, $dir or die "$dir: $!";
+  my @outputs;
+  for my $entry (readdir $dh) { push @outputs, $entry if $entry =~ /^rebuilt_.*\.gff$/ }
+  for my $file (sort @outputs) {
+    open my $fh, '<', "$dir/$file" or next;
+    while (my $line = <$fh>) {
+      chomp $line;
+      my @f = split /\t/, $line;
+      next unless @f >= 9 && $f[1] eq 'Mender';
+      for my $field (split /;/, $f[8]) { push @bad, "$file: $field" if $field !~ /=/ }
+    }
+    close $fh;
+  }
+  closedir $dh;
+  check(!@bad, 'G1: no Mender attribute without "=" in any rebuild output', join(' | ', @bad[0 .. ($#bad < 4 ? $#bad : 4)]));
 }
 
 print $failed ? "\n$failed FAILED, $passed passed\n" : "all $passed checks passed\n";

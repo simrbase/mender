@@ -29,19 +29,38 @@ use Getopt::Long;
 ##   at most --max_refs; the Rank=1 alignment is judged, and the first SUPPORTED
 ##   candidate is used. A distant reference aligned to the genome makes spurious
 ##   frameshifts; a closer one of the same family often aligns cleanly:
-##     SUPPORTED     protein coverage >= --min_prot_cov, no frameshift (fs:i:0),
+##   References whose description (--ref_fa header, description: field) matches
+##   --exclude_ref_desc (default "readthrough|novel protein") are not tried: a readthrough
+##   or fused protein of the reference species spans two real neighbouring genes and
+##   aligns cleanly across both (BRAPUM Helixer 2026-12-18: COMMD3-BMI1 and other human
+##   readthroughs joined two chicken-confirmed separate genes). Recorded in refs_failed as
+##   <ref>=excluded_description.
+##     SUPPORTED     protein coverage >= --min_prot_cov (ALIGNED residues of the reference,
+##                   from miniprot's CIGAR: M + phase-split codons; not the span from first
+##                   to last aligned residue, which passes an alignment skipping a block), no frameshift (fs:i:0),
 ##                   no in-frame stop (st:i:0), on the merged gene's strand, and its CDS
 ##                   overlaps the CDS of every source gene (any of its transcripts; the
 ##                   gene's span when its CDS is unknown)
 ##                   the alignment identity is >= --min_identity (default 0.50: under it
 ##                   the reference is a distant relative or a paralog's transcript, and
 ##                   the exons it places are not evidence);
-##                   every source gene keeps >= --min_piece_kept (default 0.50) of its CDS
-##                   in the model (a piece that aligns over a third of itself is cut down
-##                   to that third: a complete gene trimmed to join its neighbour);
+##                   every source gene keeps >= --min_piece_kept (default 0.50) of the part
+##                   of its CDS that aligns to the reference (from --diamond: the piece's
+##                   DIAMOND hits to that reference, else to any candidate of the merge; the
+##                   whole CDS without --diamond or a hit). A complete gene trimmed to join a
+##                   neighbour aligns over all of itself and still fails; a piece carrying
+##                   sequence no reference has (a mispredicted exon) may lose that sequence
+##                   (BRAPUM 2026-12-18: 81 of 105 keeps_ failures were that case);
 ##                   and the model does not run into a gene outside the merge, unless that
 ##                   gene is one more piece of the same gene (see Neighbours below)
 ##     NOT_SUPPORTED otherwise (the reason is recorded)
+##   Species: once a candidate is SUPPORTED, the remaining candidates of OTHER species are
+##   tried until one also supports the merge (species of a reference: --ref_species, a
+##   two-column id/species table, else the letters its id begins with: ENSACAP, ENSPVIP,
+##   ENSP; an own-transcript ORF counts as species "own"). support_species lists them.
+##   With --min_species N (default 1) a merge supported by fewer species is NOT_SUPPORTED
+##   (one_species:<species>): a fused protein in one reference species cannot join two
+##   genes alone. The model is always the first SUPPORTED candidate's.
 ##   SUPPORTED:     the gene's transcripts are replaced by the miniprot model: one
 ##                  mRNA, phases from miniprot; gene span = model. miniprot gives the CDS
 ##                  only; UTRs come back from the source genes (see UTRs below)
@@ -129,6 +148,7 @@ use Getopt::Long;
 ##        [--flank 5000] [--min_prot_cov 0.80] [--miniprot_bin miniprot] [--samtools_bin samtools]
 ##        [--threads 1] [--scratch DIR] [--max_refs 10] [--min_identity 0.50]
 ##        [--min_piece_kept 0.50] [--diamond diamond.out] [--min_in_frame 0.50] [--min_inside 0.90]
+##        [--exclude_ref_desc 'readthrough|novel protein'] [--min_species 1] [--ref_species ids.tsv]
 
 my ($merged_gff, $merge_table, $ref_fa, $genome_fa, $out_gff, $report, $removed_gff);
 my $flank        = 5000;
@@ -148,6 +168,9 @@ my $max_start_walk = 300;    # nt walked upstream, in frame, for an ATG
 my $max_stop_walk  = 150;    # nt walked downstream, in frame, for a stop codon
 my $diamond;                 # step 2's DIAMOND output: which references each gene hits (neighbour check)
 my $max_refs     = 10;   # = the candidates find_split_genes.pl writes; often several isoforms of one gene
+my $exclude_ref_desc = 'readthrough|novel protein';   # references never tried (fused / readthrough proteins)
+my $min_species  = 1;    # reference species that must each support a merge
+my $ref_species_tsv;     # optional id -> species table (RefSeq XP_ ids do not tell the species)
 GetOptions(
     "merged_gff=s"   => \$merged_gff,
     "removed_gff=s"  => \$removed_gff,
@@ -174,7 +197,24 @@ GetOptions(
     "transcript_orfs=s" => \$transcript_orfs,
     "minimap2_bin=s"    => \$minimap2_bin,
     "min_transcript_identity=f" => \$min_transcript_identity,
+    "exclude_ref_desc=s" => \$exclude_ref_desc,
+    "min_species=i"      => \$min_species,
+    "ref_species=s"      => \$ref_species_tsv,
 ) or die "Error in options\n";
+die "--min_species must be at least 1\n" if $min_species < 1;
+my $exclude_re = $exclude_ref_desc ne "" ? qr/$exclude_ref_desc/i : undef;
+
+# species of a reference: the table, else an own-transcript ORF ("own"), else its id's leading letters
+my %species_of;
+if (defined $ref_species_tsv) {
+    open my $sp_fh, "<", $ref_species_tsv or die "cant open $ref_species_tsv: $!\n";
+    while (my $line = <$sp_fh>) {
+        chomp $line;
+        my ($ref_id, $species) = split /\t/, $line;
+        $species_of{$ref_id} = $species if defined $species && $species ne "";
+    }
+    close $sp_fh;
+}
 for my $required ([merged_gff => $merged_gff], [removed_gff => $removed_gff], [merge_table => $merge_table], [ref_fa => $ref_fa],
                   [genome_fa => $genome_fa], [out => $out_gff], [report => $report]) {
     die "--$required->[0] is required\n" unless defined $required->[1];
@@ -295,6 +335,29 @@ while (my $line = <$rf>) {
 }
 close $rf;
 
+# a value for a GFF3 attribute: ; = & % and tab are escaped (a reason such as
+# "transcript:x/orf_protein:y" or a reference id must not end the attribute)
+sub gff_escape {
+    my ($value) = @_;
+    $value =~ s/([;=&%\t])/sprintf("%%%02X", ord($1))/ge;
+    return $value;
+}
+
+# the species a reference stands for (two references of one species are not two lines of evidence)
+sub species_of_ref {
+    my ($ref) = @_;
+    return $species_of{$ref} if exists $species_of{$ref};
+    return "own" if $own_orf{$ref};
+    my ($letters) = $ref =~ /^([A-Za-z]+)/;
+    return $letters // $ref;
+}
+# a reference never tried: its description says it is a readthrough / fused protein
+sub excluded_ref {
+    my ($ref) = @_;
+    return 0 unless defined $exclude_re;
+    return (($ref_desc{$ref} // "") =~ $exclude_re) ? 1 : 0;
+}
+
 # read the merged GFF: Mender gene blocks (gene line, then its mRNA and children) and everything else
 my (@order, %block, %gene_info);
 # genes outside the merges (for the neighbour check): span, strand, transcripts with CDS and exons
@@ -402,16 +465,36 @@ sub placeholder_cds {
 }
 # gene -> { reference => 1 } from step 2's DIAMOND output (queries are transcript / protein ids)
 my %gene_refs;
+# source transcript -> reference -> [[qstart, qend], ...]: where the piece's protein aligns
+my %piece_hits;
 if (defined $diamond) {
+    my (%queries, %mapped);
     open my $dm, "<", $diamond or die "cant open $diamond: $!\n";
     while (my $line = <$dm>) {
         chomp $line;
-        my ($query, $subject) = split /\t/, $line;
+        # step 2's columns: qseqid sseqid pident length mismatch gapopen qstart qend ...
+        my ($query, $subject, @rest) = split /\t/, $line;
         next unless defined $subject;
+        $queries{$query} = 1;
+        if ($tx_gene{$query}) {
+            $mapped{$query} = 1;
+            push @{ $piece_hits{$query}{$subject} }, [ $rest[4], $rest[5] ] if defined $rest[5];
+            next;
+        }
         my $gene = $other_tx_gene{$query} // (exists $other_info{$query} ? $query : undef);
-        $gene_refs{$gene}{$subject} = 1 if defined $gene;
+        next unless defined $gene;
+        $mapped{$query} = 1;
+        $gene_refs{$gene}{$subject} = 1;
     }
     close $dm;
+    # DIAMOND queries are transcript (or gene) ids of the GFF. A proteome named another way
+    # (MAKER -PA vs -RA, NCBI XP_ vs rna-) maps nothing: every neighbour would then look like a
+    # gene with no hit at all and be absorbed. Stop instead.
+    my $n_queries = scalar keys %queries;
+    my $n_mapped  = scalar keys %mapped;
+    die "only $n_mapped of $n_queries DIAMOND query ids in $diamond are transcript or gene ids of the GFF;\n"
+      . "  the proteome's ids must be the GFF's mRNA (or gene) ids\n"
+        if $n_queries > 0 && $n_mapped < 0.5 * $n_queries;
 }
 my %absorbed_by;   # gene outside the merges -> the merged gene that took it in
 
@@ -492,6 +575,62 @@ sub transcription_order {
     for my $seg (@segments) { push @copies, [@$seg] }
     my @ordered = $strand eq "-" ? sort(by_end_descending @copies) : sort(by_start_ascending @copies);
     return @ordered;
+}
+
+# The part of a source gene's CDS whose protein aligns to a reference (step 2's DIAMOND hits
+# of its longest transcript): genome segments [start, end]. The hits to $ref, else to the
+# candidate of this merge with the widest hit. Undef when the piece has no such hit (the
+# caller then measures against the whole CDS).
+sub aligned_cds_of_piece {
+    my ($sg, $ref, $g) = @_;
+    my $longest = $source_txs{$sg} ? $source_txs{$sg}[0] : undef;
+    return undef unless $longest && $piece_hits{ $longest->{tx} };
+    my $hits_by_ref = $piece_hits{ $longest->{tx} };
+    my $use_ref = $hits_by_ref->{$ref} ? $ref : undef;
+    unless (defined $use_ref) {
+        my $widest = 0;
+        for my $candidate (@{ $g->{refs} // [] }) {
+            for my $hit (@{ $hits_by_ref->{$candidate} // [] }) {
+                my $width = $hit->[1] - $hit->[0] + 1;
+                ($use_ref, $widest) = ($candidate, $width) if $width > $widest;
+            }
+        }
+    }
+    return undef unless defined $use_ref;
+
+    # union of the aligned protein intervals (residues, 1-based)
+    my @copies;
+    for my $hit (@{ $hits_by_ref->{$use_ref} }) { push @copies, [ @$hit ] }
+    my @aa = sort by_start_ascending @copies;
+    my @union;
+    for my $interval (@aa) {
+        if (@union && $interval->[0] <= $union[-1][1] + 1) {
+            $union[-1][1] = $interval->[1] if $interval->[1] > $union[-1][1];
+        } else {
+            push @union, [ @$interval ];
+        }
+    }
+
+    # residue r is CDS bases offset + 3(r-1) .. offset + 3r - 1 (0-based along the spliced CDS,
+    # offset = the first segment's phase); walk the CDS in transcription order to the genome
+    my @ordered = transcription_order($g->{strand}, @{ $longest->{cds} });
+    my $offset = ($ordered[0][2] // 0) =~ /^[012]$/ ? $ordered[0][2] : 0;
+    my @genome;
+    for my $interval (@union) {
+        my ($from, $to) = ($offset + 3 * ($interval->[0] - 1), $offset + 3 * $interval->[1] - 1);
+        my $walked = 0;
+        for my $seg (@ordered) {
+            my $len = $seg->[1] - $seg->[0] + 1;
+            my ($lo, $hi) = ($walked, $walked + $len - 1);
+            $walked += $len;
+            next if $hi < $from || $lo > $to;
+            my $first = $from > $lo ? $from - $lo : 0;   # bases into this segment, 5' to 3'
+            my $last  = $to   < $hi ? $to   - $lo : $len - 1;
+            if ($g->{strand} eq "-") { push @genome, [ $seg->[1] - $last, $seg->[1] - $first ] }
+            else                     { push @genome, [ $seg->[0] + $first, $seg->[0] + $last ] }
+        }
+    }
+    return @genome ? \@genome : undef;
 }
 
 # index of the segment holding genome position $pos, or undef
@@ -679,7 +818,22 @@ sub try_reference {
     ($try{st}) = ($paf // "") =~ /\tst:i:(\d+)/;
     $try{fs} //= 0;
     $try{st} //= 0;
-    $try{prot_cov} = ($t_end - $t_start + 1) / $try{prot_len};
+    # coverage of the reference = residues aligned, from the CIGAR: M (amino acids) plus one
+    # residue per phase-split codon (U, V); I (reference residues missing in the genome) and the
+    # residues between t_start and t_end the alignment skipped do not count
+    my ($cigar) = ($paf // "") =~ /\tcg:Z:(\S+)/;
+    my $aligned = 0;
+    if (defined $cigar) {
+        while ($cigar =~ /(\d+)([MIDFGNUV])/g) {
+            my ($count, $op) = ($1, $2);
+            $aligned += $count if $op eq "M";
+            $aligned += 1      if $op eq "U" || $op eq "V";
+        }
+    } else {
+        $aligned = $t_end - $t_start + 1;   # no CIGAR: fall back to the span
+    }
+    $try{prot_span} = ($t_end - $t_start + 1) / $try{prot_len};
+    $try{prot_cov}  = $aligned / $try{prot_len};
 
     # to genome coordinates: [start, end, strand, phase]
     my $shift = $r_start - 1;
@@ -727,12 +881,18 @@ sub judge {
     $try->{covered} = $covered;
     $try->{covered_sources} = \@covered_sources;
 
-    # every source gene must keep most of its own CDS in the model
+    # every source gene must keep most of the part of its CDS that aligns to a reference (all of
+    # its CDS when that part is unknown): a complete gene is not cut down to join a neighbour,
+    # but sequence no reference has (a mispredicted exon on the piece) may be left out
     my @cut_down;
     for my $sg (@sources) {
         my $longest = $source_txs{$sg} ? $source_txs{$sg}[0] : undef;
         next unless $longest && $longest->{len} > 0;
-        my $kept = shared_bases($longest->{cds}, \@gcds) / $longest->{len};
+        my $aligned = aligned_cds_of_piece($sg, $ref, $g);
+        my $basis   = $aligned // $longest->{cds};
+        my $length  = cds_length(@$basis);
+        next unless $length > 0;
+        my $kept = shared_bases($basis, \@gcds) / $length;
         push @cut_down, sprintf("keeps_%.2f_of_%s", $kept, $sg) if $kept > 0 && $kept < $min_piece_kept;
     }
 
@@ -949,7 +1109,7 @@ sub try_transcript {
 
 open my $rep, ">", $report or die "cant write $report: $!\n";
 print $rep join("\t", qw(new_gene_id merge_id rebuild_ref region prot_len prot_cov identity positive frameshifts stops
-                         n_cds sources_covered result reason ref_rank refs_tried rebuild_ref_desc refs_failed absorbed evidence dropped_pieces)), "\n";
+                         n_cds sources_covered result reason ref_rank refs_tried rebuild_ref_desc refs_failed absorbed evidence dropped_pieces support_species)), "\n";
 
 my %new_block;   # gid -> [lines] for SUPPORTED genes (replacing the placeholder transcripts)
 my %gene_attr;   # gid -> attribute string to append
@@ -961,15 +1121,19 @@ for my $item (@order) {
     my $gid = $item->[1];
     my $g = $gene_info{$gid};
     $g->{id} = $gid;
-    my @refs;
+    my (@refs, @excluded);
     for my $ref (@{ $candidates{ $g->{merge_id} // "" } // [] }) {
-        push @refs, $ref if defined $ref_seq{$ref} && $ref_seq{$ref} ne "";
+        next unless defined $ref_seq{$ref} && $ref_seq{$ref} ne "";
+        if (excluded_ref($ref)) { push @excluded, "$ref=excluded_description"; next }
+        push @refs, $ref;
     }
+    $g->{refs} = \@refs;
     unless (@refs) {
         my $listed = $candidates{ $g->{merge_id} // "" } // [];
+        my $why = @excluded ? "all_candidates_excluded" : "no_reference_protein";
         print $rep join("\t", $gid, $g->{merge_id} // ".", $listed->[0] // ".", (".") x 9,
-                        "NOT_SUPPORTED", "no_reference_protein", ".", 0, ".", ".", ".", ".", "."), "\n";
-        $gene_attr{$gid} = ";miniprot_support=NOT_SUPPORTED:no_reference_protein";
+                        "NOT_SUPPORTED", $why, ".", 0, ".", (@excluded ? join("|", @excluded) : "."), ".", ".", ".", "."), "\n";
+        $gene_attr{$gid} = ";miniprot_support=NOT_SUPPORTED:$why";
         $n_not++;
         next;
     }
@@ -1000,7 +1164,7 @@ for my $item (@order) {
             if ($try->{result} ne "SUPPORTED" && $try->{reason} =~ /^(?:no_alignment|orf_not_aligned|transcript_not_in_fasta)$|orf_partly_aligned/) {
                 my $nucleotide_reason = $try->{reason};
                 $try = try_reference($g, $refs[$i], $region_fa, $r_start, $region, 1);
-                $try->{reason} = "transcript:$nucleotide_reason;orf_protein:$try->{reason}" if $try->{result} ne "SUPPORTED";
+                $try->{reason} = "transcript:$nucleotide_reason/orf_protein:$try->{reason}" if $try->{result} ne "SUPPORTED";
             }
         } else {
             $try = try_reference($g, $refs[$i], $region_fa, $r_start, $region);
@@ -1011,7 +1175,6 @@ for my $item (@order) {
         push @failed, "$refs[$i]=$try->{reason}";
         push @tries, $try;
     }
-    unlink $region_fa;
 
     # Part of a chain: no reference supports the whole merge, but a model's one fault is that it
     # leaves pieces out, and the two or more it covers are next to each other in the chain
@@ -1037,8 +1200,43 @@ for my $item (@order) {
             last;
         }
     }
+    # Other species: the remaining candidates of species not yet supporting the merge, in rank
+    # order, until --min_species is reached or they run out. Their models are not used; each
+    # SUPPORTED one is a further, independent line of evidence (a fused protein of one species
+    # cannot supply it). With --min_species 1 they are still tried once, to report the count.
+    my @support_species;
+    if ($chosen) {
+        my %has = (species_of_ref($chosen->{ref}) => 1);
+        @support_species = (species_of_ref($chosen->{ref}));
+        my $want = $min_species > 2 ? $min_species : 2;
+        for my $j ($rank .. $#refs) {
+            last if @support_species >= $want;
+            my $species = species_of_ref($refs[$j]);
+            next if $has{$species};
+            my $check = $own_orf{ $refs[$j] }
+                ? try_transcript($g, $refs[$j], $region_fa, $r_start, $region, $region_seq)
+                : try_reference($g, $refs[$j], $region_fa, $r_start, $region);
+            $tried++;
+            if ($check->{result} eq "SUPPORTED") { $has{$species} = 1; push @support_species, $species }
+        }
+    }
+    unlink $region_fa;
+
+    # --min_species: too few species support the merge -> NOT_SUPPORTED (the pieces stay apart)
+    my $species_rejected = 0;
+    if ($chosen && @support_species < $min_species) {
+        @{$chosen}{qw(result reason)} = ("NOT_SUPPORTED", "one_species:" . join("+", @support_species));
+        if (@dropped) {   # a part-of-a-chain choice is undone: every piece goes back
+            $g->{sources} = [ sort by_source_start @{ $g->{sources} }, @dropped ];
+            $g->{dropped} = [];
+            @dropped = ();
+            $n_subchain--;
+        }
+        ($first, $chosen, $species_rejected) = ($chosen, undef, 1);
+    }
+
     my $use = $chosen // $first;
-    $rank = 1 unless $chosen;
+    $rank = 1 unless $chosen || $species_rejected;
 
     my ($result, $reason) = @{$use}{qw(result reason)};
     my @row = ($gid, $g->{merge_id} // ".", $use->{ref}, $region, $use->{prot_len});
@@ -1049,13 +1247,16 @@ for my $item (@order) {
         push @row, (".") x 7;
     }
     my @absorbed = $chosen ? @{ $chosen->{absorb} // [] } : ();
-    shift @failed unless $chosen;   # NOT_SUPPORTED: the first candidate's reason is the row's own reason
+    shift @failed unless $chosen || $species_rejected;   # NOT_SUPPORTED: the first candidate's reason is the row's own reason
+    push @failed, @excluded;
     print $rep join("\t", @row, $result, $reason, $rank, $tried, $ref_desc{ $use->{ref} } // ".",
                     (@failed ? join("|", @failed) : "."), (@absorbed ? join(",", @absorbed) : "."),
-                    ($chosen ? $chosen->{evidence} : "."), (@dropped ? join(",", @dropped) : ".")), "\n";
+                    ($chosen ? $chosen->{evidence} : "."), (@dropped ? join(",", @dropped) : "."),
+                    (@support_species ? join(",", @support_species) : ".")), "\n";
 
-    my $attrs = ";miniprot_support=$result" . ($reason ne "." ? ":$reason" : "")
-              . ";miniprot_ref=$use->{ref};miniprot_ref_rank=$rank;miniprot_refs_tried=$tried";
+    my $attrs = ";miniprot_support=$result" . ($reason ne "." ? ":" . gff_escape($reason) : "")
+              . ";miniprot_ref=$use->{ref};miniprot_ref_rank=$rank;miniprot_refs_tried=$tried"
+              . (@support_species ? ";support_species=" . join(",", @support_species) : "");
     $attrs .= sprintf(";miniprot_prot_cov=%.3f;miniprot_identity=%s;miniprot_positive=%s",
                       $use->{prot_cov}, $use->{identity} // ".", $use->{positive} // ".") if $use->{gcds};
     $gene_attr{$gid} = $attrs;
@@ -1141,8 +1342,8 @@ for my $item (@order) {
     # with its own stop. When miniprot's last coding base lies inside one of that fragment's
     # CDS segments, at the end of a codon in the fragment's reading frame, and the fragment
     # ends in a stop codon, the fragment's CDS from there on completes the model. Otherwise
-    # the model is kept as it is, marked stop_codon=absent -- never extended into genome
-    # sequence no annotation covered, where the first stop found is usually the wrong one.
+    # the walk below looks for the first in-frame stop downstream, at most --max_stop_walk nt
+    # (stop_codon=extended_downstream:<n>nt); failing that the model stays stop_codon=absent.
     my $end_note = $use->{stop} ? "present" : "absent";
     my $three = end_source("3prime", $strand, @sources);
     if (!$use->{stop} && $three) {

@@ -98,9 +98,12 @@ The MSA junction scoring keys (`min_junction_score`, `no_msa`, `aligner`, `w_con
 |-----|-----------------|---------|-------|
 | `run_miniprot` | Rebuild each merged gene with miniprot in step 6 | `yes` | The merge's tiling reference proteins are aligned across the merged locus, best-ranked first. SUPPORTED: the placeholder model is replaced (real splice sites, missing exon recovered, start/stop codons completed from the end fragments when needed, their UTRs put back where the rebuilt start/stop is theirs). NOT_SUPPORTED: step 8 fails the merge (`NO_PROTEIN_SPAN`). Congeria negative control: 100/100 false merges NOT_SUPPORTED |
 | `flank` | bp added on each side of the merged gene for the miniprot search | `5000` | — |
-| `min_prot_cov` | Minimum fraction of the reference protein the alignment must cover | `0.80` | Also required: no frameshift, no in-frame stop, CDS over every source gene |
+| `min_prot_cov` | Minimum fraction of the reference protein the alignment must cover (aligned residues, from miniprot's CIGAR) | `0.80` | Also required: no frameshift, no in-frame stop, CDS over every source gene |
 | `min_identity` | Minimum identity of the miniprot alignment | `0.50` | Under it the reference is a distant relative or a paralog's transcript |
-| `min_piece_kept` | Fraction of each source gene's CDS the rebuilt model must keep | `0.50` | A piece cut down to less is a gene trimmed to fit its neighbour |
+| `min_piece_kept` | Fraction of the part of each source gene's CDS that aligns to the reference (step 2 DIAMOND) the rebuilt model must keep | `0.50` | A complete gene cut down to fit its neighbour still fails; sequence no reference has may be left out. Whole CDS when the piece has no hit |
+| `exclude_ref_desc` | References whose description matches this pattern (case ignored) are never used to rebuild | `readthrough\|novel protein` | Fused / readthrough proteins join two real genes. Needs the `description:` field in `subject_fa` headers. Blank = off |
+| `min_species` | Reference species that must each support a merge | `1` | `support_species` (miniprot.tsv, GFF) lists them; `2` stops a fused protein of one species joining two genes alone |
+| `ref_species` | Optional reference id -> species table | blank | Default: the letters an id begins with; own-transcript ORFs = `own` |
 | `min_in_frame` | A neighbouring gene with no DIAMOND hit is absorbed when the model reads this fraction of its CDS in frame | `0.50` | A neighbour that hits the model's reference is absorbed; any other overlapped gene makes the merge NOT_SUPPORTED |
 | `min_inside` | A neighbouring gene with no DIAMOND hit is also absorbed when this fraction of its CDS lies inside the model's CDS, in any frame | `0.90` | A short ORF called on top of a coding exon |
 | `min_transcript_identity` | Identity an own transcript must reach on the merged locus | `0.95` | Under it the transcript belongs to another locus |

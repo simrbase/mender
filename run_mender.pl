@@ -185,6 +185,9 @@ my $mp_min_inside     = cfg("miniprot", "min_inside",     "0.90");
 my $mp_min_tx_identity = cfg("miniprot", "min_transcript_identity", "0.95");
 my $mp_max_start_walk = cfg("miniprot", "max_start_walk", "300");
 my $mp_max_stop_walk  = cfg("miniprot", "max_stop_walk",  "150");
+my $mp_exclude_desc   = cfg("miniprot", "exclude_ref_desc", "readthrough|novel protein");
+my $mp_min_species    = cfg("miniprot", "min_species", "1");
+my $mp_ref_species    = cfg("miniprot", "ref_species", "");
 
 # config keys of the MSA junction scoring, removed 2026-09-28 (it did not separate
 # false merges from real ones): accepted but ignored, with a warning
@@ -261,9 +264,15 @@ my $perl_bin     = cfg("paths", "perl_bin",     "") || "perl";
         max_refs             => $mp_max_refs,
         max_start_walk       => $mp_max_start_walk,
         max_stop_walk        => $mp_max_stop_walk,
+        min_species          => $mp_min_species,
         large_span_warn      => $large_span_warn,
         large_span_hard      => $large_span_hard,
     );
+    # exclude_ref_desc: a Perl pattern, passed single-quoted to the rebuild
+    push @errors, "exclude_ref_desc: must not contain a single quote" if $mp_exclude_desc =~ /'/;
+    push @errors, "exclude_ref_desc: not a valid pattern: '$mp_exclude_desc'" unless eval { qr/$mp_exclude_desc/; 1 };
+    push @errors, "min_species: must be 1 or more" if $mp_min_species =~ /^\d+$/ && $mp_min_species < 1;
+    push @errors, "ref_species: file not found: $mp_ref_species" if $mp_ref_species ne "" && !-f $mp_ref_species;
     for my $key (sort keys %numeric) {
         push @errors, "$key: must be numeric, got '$numeric{$key}'"
             unless $numeric{$key} =~ /^-?\d+(\.\d+)?$/;
@@ -720,12 +729,12 @@ if ($run_steps{4}) {
     run_cmd(
         "$perl_bin $find_script " .
         ($asym_trim =~ /^no$/i ? "--no_asym_trim " : "") .
-        ($large_span_warn  ? "--large_span_warn $large_span_warn "       : "") .
-        ($large_span_hard  ? "--large_span_extreme $large_span_hard "    : "") .
-        ($max_dist         ? "--max_dist $max_dist "                      : "") .
-        ($wiggle           ? "--wiggle $wiggle "                          : "") .
-        ($asym_threshold   ? "--asym_threshold $asym_threshold "         : "") .
-        ($low_cov_thresh   ? "--low_cov_thresh $low_cov_thresh "         : "") .
+        ($large_span_warn ne ""  ? "--large_span_warn $large_span_warn "       : "") .
+        ($large_span_hard ne ""  ? "--large_span_extreme $large_span_hard "    : "") .
+        ($max_dist ne ""         ? "--max_dist $max_dist "                      : "") .
+        ($wiggle ne ""           ? "--wiggle $wiggle "                          : "") .
+        ($asym_threshold ne ""   ? "--asym_threshold $asym_threshold "         : "") .
+        ($low_cov_thresh ne ""   ? "--low_cov_thresh $low_cov_thresh "         : "") .
         "--frag_min_qcov $frag_min_qcov --ref_min_qcov $ref_min_qcov --end_tol $end_tol --max_evalue $evalue " .
         "--overlap_min_frac $overlap_min_frac --overlap_min_qcov $overlap_min_qcov " .
         ($transcripts_fa ? "--own_refs $own_orfs_tsv " : "") .
@@ -813,6 +822,8 @@ if ($run_steps{6}) {
               . " --flank $mp_flank --min_prot_cov $mp_min_prot_cov --max_refs $mp_max_refs --threads $threads"
               . " --min_identity $mp_min_identity --min_piece_kept $mp_min_piece_kept --min_in_frame $mp_min_in_frame --min_inside $mp_min_inside"
               . " --max_start_walk $mp_max_start_walk --max_stop_walk $mp_max_stop_walk"
+              . " --exclude_ref_desc '$mp_exclude_desc' --min_species $mp_min_species"
+              . ($mp_ref_species ne "" ? " --ref_species $mp_ref_species" : "")
               . (-s $diamond_out ? " --diamond $diamond_out" : "")
               . ($transcripts_fa ? " --transcripts_fa $transcripts_fa --transcript_orfs $own_orfs_tsv"
                                  . " --minimap2_bin $minimap2_bin --min_transcript_identity $mp_min_tx_identity" : "")
@@ -846,7 +857,27 @@ if ($run_steps{7}) {
         print "  Output genes:   $after\n";
         print "  Removed genes:  $removed\n";
         print "  Merged genes:   $merged\n";
-        my $expected = $before - $removed + $merged;
+        # a part-of-a-chain merge puts its dropped pieces back into the annotation; they are
+        # still listed in removed.gff (miniprot.tsv dropped_pieces), so add them back here
+        my $dropped = 0;
+        my $mp_tsv = "$run_dir/miniprot.tsv";
+        if (-f $mp_tsv && open my $mp_fh, "<", $mp_tsv) {
+            my $mp_header = <$mp_fh>;
+            chomp $mp_header;
+            my @mp_cols = split /\t/, $mp_header;
+            my $dropped_col;
+            for my $col_index (0 .. $#mp_cols) { $dropped_col = $col_index if $mp_cols[$col_index] eq "dropped_pieces" }
+            while (my $mp_line = <$mp_fh>) {
+                chomp $mp_line;
+                my @mp_fields = split /\t/, $mp_line;
+                next unless defined $dropped_col && defined $mp_fields[$dropped_col] && $mp_fields[$dropped_col] ne ".";
+                my @pieces = split /,/, $mp_fields[$dropped_col];
+                $dropped += scalar @pieces;
+            }
+            close $mp_fh;
+        }
+        print "  Dropped pieces: $dropped (part-of-a-chain merges, back in the annotation)\n" if $dropped;
+        my $expected = $before - $removed + $merged + $dropped;
         print "  Expected after: $expected\n";
         if ($after == $expected) {
             print "  Gene count: OK\n";
@@ -994,7 +1025,13 @@ if ($run_steps{9}) {
     my $fail_gff   = "$tv_out/fail.gff3";
     my $report_tsv = "$tv_out/report.tsv";
 
-    if (-f $fail_gff && !$dry_run) {
+    my $fail_is_stale = (-f $fail_gff && -f $output_gff && !$run_steps{8} && -M $fail_gff > -M $output_gff) ? 1 : 0;
+    if ($fail_is_stale && !$dry_run) {
+        # gene ids are a counter (+ date): an old fail.gff3 names other merges, or none
+        print "\nWARNING: $fail_gff is older than $output_gff and step 8 was not run:\n"
+            . "  validated.gff NOT rebuilt. Run step 8 (--steps 8) to validate the new merges.\n";
+    }
+    if (-f $fail_gff && !$dry_run && !$fail_is_stale) {
         print "\n", "=" x 60, "\n";
         print "FINAL VALIDATED GFF\n";
         print "=" x 60, "\n";
@@ -1294,7 +1331,10 @@ if ($run_steps{10}) {
     $r->("  flank:                      $mp_flank bp");
     $r->("  min_prot_cov:               $mp_min_prot_cov");
     $r->("  min_identity:               $mp_min_identity");
-    $r->("  min_piece_kept:             $mp_min_piece_kept");
+    $r->("  min_piece_kept:             $mp_min_piece_kept  (of the part of each piece that aligns)");
+    $r->("  exclude_ref_desc:           $mp_exclude_desc");
+    $r->("  min_species:                $mp_min_species");
+    $r->("  ref_species:                " . ($mp_ref_species ne "" ? $mp_ref_species : "(id prefix)"));
     $r->("  min_in_frame:               $mp_min_in_frame");
     $r->("  min_inside:                 $mp_min_inside");
     $r->("  min_transcript_identity:    $mp_min_tx_identity");

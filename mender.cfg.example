@@ -489,9 +489,32 @@ min_prot_cov = 0.80
 ## a distant relative or a paralog's transcript; the exons it places are not evidence.
 min_identity = 0.50
 
-## min_piece_kept: every source gene must keep at least this fraction of its own CDS in the
-## rebuilt model. A piece that aligns over a third of itself would be cut down to that third.
+## min_piece_kept: every source gene must keep at least this fraction of the part of its CDS
+## that aligns to the reference (step 2's DIAMOND hits; the whole CDS when there is none). A
+## complete gene trimmed to join its neighbour aligns over all of itself and still fails; a
+## piece carrying sequence no reference has (a mispredicted exon) may lose it. (Until
+## 2026-12-18 the whole CDS: on BRAPUM Helixer 81 of 105 such failures were real splits.)
 min_piece_kept = 0.50
+
+## exclude_ref_desc: reference proteins whose description (the description: field of the
+## subject_fa header, as Ensembl writes it) matches this Perl pattern, case ignored, are never
+## used to rebuild. A readthrough or fused protein spans two real neighbouring genes and
+## aligns cleanly across both: on BRAPUM Helixer (2026-12-18) human COMMD3-BMI1 and other
+## readthrough "novel protein"s joined pairs a held-out species (chicken) keeps apart; the
+## pattern took out none of the merges chicken confirms. Keep the descriptions in subject_fa.
+## Blank = off.
+exclude_ref_desc = readthrough|novel protein
+
+## min_species: how many reference species must each give a SUPPORTED model for a merge to
+## pass. 1 = any one (the other species are still tried and listed in support_species);
+## 2 = a fused protein of one species (unlabelled, e.g. a lizard TRIM28+UBE2M model) cannot
+## join two genes alone. Species of a reference: ref_species, else the letters its id begins
+## with (ENSACAP / ENSPVIP / ENSP); an own-transcript ORF counts as one species, "own".
+min_species = 1
+
+## ref_species: optional two-column table (reference id <tab> species). Needed when the ids do
+## not tell the species (RefSeq XP_ of several species in one subject_fa).
+ref_species =
 
 ## min_in_frame: a same-strand gene next to the merge that the model runs into is absorbed
 ## when it hits the model's reference in DIAMOND, or when it has no DIAMOND hit at all and

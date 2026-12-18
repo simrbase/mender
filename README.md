@@ -189,6 +189,15 @@ negative control of 100 deliberately false merges every one scored GOOD_MSA, the
 as real merges. The miniprot rebuild in step 6 and the reference coverage in step 8 separate
 them (see "Rebuilding merged genes with miniprot").
 
+What step 8 adds for a REBUILT gene: the model is the rebuild reference projected on the
+genome, and step 8 searches it against the same reference set, so its best hit is usually that
+reference and `merged_cov >= 0.80` holds by construction. For rebuilt genes step 8 is a
+consistency check (the model translates, has no internal stop, still covers a reference after
+the start / stop walks), not a second line of evidence. Independent evidence is a second
+reference species supporting the merge (`min_species`, `support_species`), the species' own
+transcripts or IsoSeq reads, or a held-out species searched afterwards. It is a real check for
+placeholder merges (`run_miniprot = no`).
+
 ---
 
 ## How the Protein Homology Analysis Works
